@@ -55,6 +55,7 @@ jobs:
               buildTypes {
                   release {
                       minifyEnabled false
+                      signingConfig signingConfigs.debug
                   }
               }
 
@@ -286,6 +287,15 @@ jobs:
               }
           }
 
+          private val SIN_T = FloatArray(4097) { sin(it * (2f * Math.PI.toFloat() / 4096f)) }
+          private fun fsin(a: Float): Float {
+              val t = a * (4096f / (2f * Math.PI.toFloat()))
+              val fl = floor(t)
+              val i = fl.toInt() and 4095
+              val fr = t - fl
+              return SIN_T[i] + (SIN_T[i + 1] - SIN_T[i]) * fr
+          }
+
           class Sim {
               val lock = Any()
               var n = 0; var ns = 0; var w = 0; var h = 0
@@ -299,6 +309,30 @@ jobs:
               var gxI = IntArray(0); var gyI = IntArray(0)
               var rv = FloatArray(0); var rc = IntArray(0); var quads = 0
               var dirty = true
+
+              val rlock = Any()
+              val queue = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+              @Volatile var iterLimit = 20
+              private var tuneCount = 0
+              class Snap { var n = 0; var px = FloatArray(0); var py = FloatArray(0); var alive = BooleanArray(0); var hasR = BooleanArray(0); var hasD = BooleanArray(0) }
+              private val snaps = arrayOf(Snap(), Snap(), Snap())
+              private var wI = 0; private var rI = 1; private var readyI = 2; private var fresh = false
+              private val releaseCmd: () -> Unit = { gIdx = -1 }
+              fun post(r: () -> Unit) { queue.add(r) }
+              fun release() { queue.add(releaseCmd) }
+              fun tune(ms: Long) {
+                  if (ms > 14) { iterLimit = max(3, iterLimit - 2); tuneCount = 0 }
+                  else if (ms < 8) { tuneCount++; if (tuneCount >= 60) { tuneCount = 0; iterLimit = min(20, iterLimit + 1) } }
+                  else tuneCount = 0
+              }
+              private fun publish() {
+                  val s = snaps[wI]
+                  if (s.px.size != n) { s.px = FloatArray(n); s.py = FloatArray(n); s.alive = BooleanArray(n); s.hasR = BooleanArray(n); s.hasD = BooleanArray(n) }
+                  System.arraycopy(px, 0, s.px, 0, n); System.arraycopy(py, 0, s.py, 0, n)
+                  System.arraycopy(alive, 0, s.alive, 0, n); System.arraycopy(hasR, 0, s.hasR, 0, n); System.arraycopy(hasD, 0, s.hasD, 0, n)
+                  s.n = n
+                  synchronized(rlock) { val t = wI; wI = readyI; readyI = t; fresh = true }
+              }
               var frame = 0
               var avgY0 = Float.NaN
               @Volatile var sinking = false
@@ -311,7 +345,7 @@ jobs:
               val g = 9.8f
               val floorY = -520f
 
-              fun surf(x: Float): Float = 0.6f * sin(0.045f * x + time * 1.1f) + 0.3f * sin(0.12f * x - time * 0.7f)
+              fun surf(x: Float): Float = 0.6f * fsin(0.045f * x + time * 1.1f) + 0.3f * fsin(0.12f * x - time * 0.7f)
 
               fun load(st: Bitmap, tex: Bitmap?, mats: Map<Int, Mat>) {
                   synchronized(lock) {
@@ -389,16 +423,20 @@ jobs:
                       }
                       time = 0f; gIdx = -1; dirty = true
                       frame = 0; avgY0 = Float.NaN; sinking = false; cenY = 0f
+                      for (sn in snaps) sn.n = 0
+                      synchronized(rlock) { fresh = false }
+                      publish()
                   }
               }
 
               fun step(dt: Float) {
                   synchronized(lock) {
+                      while (true) { val cmd = queue.poll() ?: break; cmd() }
                       if (n == 0) return
                       time += dt
                       val sub = 2
                       val hh = dt / sub
-                      val iters = (1600000 / (max(ns, 1) * sub)).coerceIn(4, 20)
+                      val iters = min(iterLimit, (1600000 / (max(ns, 1) * sub)).coerceIn(4, 20))
                       for (s in 0 until sub) {
                           integrate(hh)
                           for (iter in 0 until iters) {
@@ -413,9 +451,10 @@ jobs:
                           if (gi2 >= 0 && gi2 < n && alive[gi2]) { qx[gi2] = px[gi2]; qy[gi2] = py[gi2] }
                       }
                       checkBreaks()
-                      flood(dt)
+                      if ((frame and 1) == 0) flood(dt * 2f)
                       frame++
                       if (frame % 20 == 0) stats()
+                      publish()
                   }
               }
 
@@ -462,6 +501,8 @@ jobs:
               }
 
               private fun solve(rev: Boolean) {
+                  val px = px; val py = py; val sa = sa; val sb = sb; val rest = rest; val sAlive = sAlive
+                  val ns = ns
                   for (q in 0 until ns) {
                       val s = if (rev) ns - 1 - q else q
                       if (!sAlive[s]) continue
@@ -532,13 +573,13 @@ jobs:
               fun smash(x: Float, y: Float, r: Float) {
                   synchronized(lock) {
                       val r2 = r * r
+                      var killed = false
                       for (i in 0 until n) {
                           if (!alive[i]) continue
                           val dx = px[i] - x; val dy = py[i] - y
-                          if (dx * dx + dy * dy < r2) alive[i] = false
+                          if (dx * dx + dy * dy < r2) { alive[i] = false; killed = true }
                       }
-                      cleanSprings()
-                      dirty = true
+                      if (killed) { cleanSprings(); dirty = true }
                   }
               }
 
@@ -561,44 +602,45 @@ jobs:
               }
 
               fun prepare() {
-                  synchronized(lock) {
-                      if (rv.size != 8 * n) { rv = FloatArray(8 * n); rc = IntArray(4 * n) }
-                      var k = 0
-                      for (i in 0 until n) {
-                          if (!alive[i]) continue
-                          val x = gxI[i]; val y = gyI[i]
-                          var exx = 1f; var exy = 0f; var eyx = 0f; var eyy = 1f
-                          val r = if (x + 1 < w) grid[y * w + x + 1] else -1
-                          val l = if (x > 0) grid[y * w + x - 1] else -1
-                          val u = if (y > 0) grid[(y - 1) * w + x] else -1
-                          val d = if (y + 1 < h) grid[(y + 1) * w + x] else -1
-                          val okR = r >= 0 && alive[r] && hasR[i]
-                          val okL = l >= 0 && alive[l] && hasR[l]
-                          val okU = u >= 0 && alive[u] && hasD[u]
-                          val okD = d >= 0 && alive[d] && hasD[i]
-                          if (okR && okL) { exx = (px[r] - px[l]) * 0.5f; exy = (py[r] - py[l]) * 0.5f }
-                          else if (okR) { exx = px[r] - px[i]; exy = py[r] - py[i] }
-                          else if (okL) { exx = px[i] - px[l]; exy = py[i] - py[l] }
-                          if (okU && okD) { eyx = (px[u] - px[d]) * 0.5f; eyy = (py[u] - py[d]) * 0.5f }
-                          else if (okU) { eyx = px[u] - px[i]; eyy = py[u] - py[i] }
-                          else if (okD) { eyx = px[i] - px[d]; eyy = py[i] - py[d] }
-                          val hx = exx * 0.56f; val hy = exy * 0.56f
-                          val vx = eyx * 0.56f; val vy = eyy * 0.56f
-                          val o = k * 8
-                          rv[o] = px[i] - hx + vx; rv[o + 1] = py[i] - hy + vy
-                          rv[o + 2] = px[i] + hx + vx; rv[o + 3] = py[i] + hy + vy
-                          rv[o + 4] = px[i] - hx - vx; rv[o + 5] = py[i] - hy - vy
-                          rv[o + 6] = px[i] + hx - vx; rv[o + 7] = py[i] + hy - vy
-                          val c0 = col[i]
-                          val o4 = k * 4
-                          rc[o4] = c0; rc[o4 + 1] = c0; rc[o4 + 2] = c0; rc[o4 + 3] = c0
-                          k++
-                      }
-                      quads = k
+                  synchronized(rlock) { if (fresh) { val t = rI; rI = readyI; readyI = t; fresh = false } }
+                  val sn = snaps[rI]
+                  val cn = min(sn.n, n)
+                  val px = sn.px; val py = sn.py; val alive = sn.alive; val hasR = sn.hasR; val hasD = sn.hasD
+                  if (rv.size != 8 * n) { rv = FloatArray(8 * n); rc = IntArray(4 * n) }
+                  var k = 0
+                  for (i in 0 until cn) {
+                      if (!alive[i]) continue
+                      val x = gxI[i]; val y = gyI[i]
+                      var exx = 1f; var exy = 0f; var eyx = 0f; var eyy = 1f
+                      val r = if (x + 1 < w) grid[y * w + x + 1] else -1
+                      val l = if (x > 0) grid[y * w + x - 1] else -1
+                      val u = if (y > 0) grid[(y - 1) * w + x] else -1
+                      val d = if (y + 1 < h) grid[(y + 1) * w + x] else -1
+                      val okR = r >= 0 && r < cn && alive[r] && hasR[i]
+                      val okL = l >= 0 && l < cn && alive[l] && hasR[l]
+                      val okU = u >= 0 && u < cn && alive[u] && hasD[u]
+                      val okD = d >= 0 && d < cn && alive[d] && hasD[i]
+                      if (okR && okL) { exx = (px[r] - px[l]) * 0.5f; exy = (py[r] - py[l]) * 0.5f }
+                      else if (okR) { exx = px[r] - px[i]; exy = py[r] - py[i] }
+                      else if (okL) { exx = px[i] - px[l]; exy = py[i] - py[l] }
+                      if (okU && okD) { eyx = (px[u] - px[d]) * 0.5f; eyy = (py[u] - py[d]) * 0.5f }
+                      else if (okU) { eyx = px[u] - px[i]; eyy = py[u] - py[i] }
+                      else if (okD) { eyx = px[i] - px[d]; eyy = py[i] - py[d] }
+                      val hx = exx * 0.56f; val hy = exy * 0.56f
+                      val vx = eyx * 0.56f; val vy = eyy * 0.56f
+                      val o = k * 8
+                      rv[o] = px[i] - hx + vx; rv[o + 1] = py[i] - hy + vy
+                      rv[o + 2] = px[i] + hx + vx; rv[o + 3] = py[i] + hy + vy
+                      rv[o + 4] = px[i] - hx - vx; rv[o + 5] = py[i] - hy - vy
+                      rv[o + 6] = px[i] + hx - vx; rv[o + 7] = py[i] + hy - vy
+                      val c0 = col[i]
+                      val o4 = k * 4
+                      rc[o4] = c0; rc[o4 + 1] = c0; rc[o4 + 2] = c0; rc[o4 + 3] = c0
+                      k++
                   }
+                  quads = k
               }
           }
-
           class GameView(private val act: MainActivity) : View(act) {
               val sim = Sim()
               private val mats = HashMap<Int, Mat>()
@@ -621,6 +663,7 @@ jobs:
               private val btnP = Paint()
               private val fxP = Paint(Paint.ANTI_ALIAS_FLAG)
               private val path = Path()
+              private val cloudR = RectF()
               private val deepP = Paint()
               private val idxPat = ShortArray(8000 * 6)
               private var follow = true
@@ -664,6 +707,7 @@ jobs:
                           val t0 = System.nanoTime()
                           if (!paused) sim.step(1f / 60f)
                           val ms = (System.nanoTime() - t0) / 1000000L
+                          sim.tune(ms)
                           if (ms < 16) Thread.sleep(16 - ms)
                       }
                   }.start()
@@ -774,7 +818,7 @@ jobs:
                       val cw = b.width * 0.7f; val ch = b.height * 0.7f
                       val x = ((sim.time * (6f + i * 3f) + i * (w / clouds.size.coerceAtLeast(1))) % (w + cw * 2f)) - cw
                       val y = h * 0.05f + (i % 3) * h * 0.1f
-                      c.drawBitmap(b, null, RectF(x, y, x + cw, y + ch), null)
+                      cloudR.set(x, y, x + cw, y + ch); c.drawBitmap(b, null, cloudR, null)
                   }
                   c.save()
                   c.translate(w / 2f, h / 2f)
@@ -852,13 +896,13 @@ jobs:
                       if (twoFinger && !skip) { cx -= (fx - lfx) / scale; cy += (fy - lfy) / scale; follow = false }
                       skip = act2 == MotionEvent.ACTION_POINTER_DOWN || act2 == MotionEvent.ACTION_POINTER_UP
                       lfx = fx; lfy = fy; twoFinger = true
-                      sim.gIdx = -1; touching = false
+                      sim.release(); touching = false
                       return true
                   }
                   if (act2 == MotionEvent.ACTION_UP || act2 == MotionEvent.ACTION_CANCEL) {
                       val was = twoFinger
                       twoFinger = false; skip = false; uiTouch = false; touching = false
-                      sim.gIdx = -1
+                      sim.release()
                       if (was) return true
                       return true
                   }
@@ -878,10 +922,10 @@ jobs:
                   tx = x; ty = y; touching = true
                   if (act2 == MotionEvent.ACTION_DOWN) {
                       when (tool) {
-                          0 -> sim.grab(x, y, 14f)
-                          1 -> sim.smash(x, y, 3f)
+                          0 -> sim.post { sim.grab(x, y, 14f) }
+                          1 -> sim.post { sim.smash(x, y, 3f) }
                           2 -> {
-                              sim.explode(x, y, 25f, 1.2f)
+                              sim.post { sim.explode(x, y, 25f, 1.2f) }
                               booms.add(floatArrayOf(x, y, System.nanoTime() / 1e9f))
                               act.playBoom()
                           }
@@ -889,7 +933,7 @@ jobs:
                   } else if (act2 == MotionEvent.ACTION_MOVE) {
                       when (tool) {
                           0 -> { sim.gx = x; sim.gy = y }
-                          1 -> sim.smash(x, y, 3f)
+                          1 -> sim.post { sim.smash(x, y, 3f) }
                       }
                   }
                   return true
@@ -2671,7 +2715,7 @@ jobs:
       - name: Build APK
         run: |
           set -o pipefail
-          gradle -p android assembleDebug --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+          gradle -p android assembleRelease --stacktrace --no-daemon 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
 
       - name: Create error log
         if: failure()
@@ -2692,7 +2736,7 @@ jobs:
           path: error_log.txt
 
       - name: Name the APK
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}.apk"
+        run: cp android/app/build/outputs/apk/release/app-release.apk "${APK_NAME}.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
