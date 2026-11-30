@@ -356,6 +356,10 @@ jobs:
               var rv = FloatArray(0); var rc = IntArray(0); var quads = 0
               var dirty = true
               var nsShort = 0
+              @Volatile var cell = 1f
+              @Volatile var ww = 0f
+              @Volatile var wh = 0f
+              @Volatile var loading = false
 
               val rlock = Any()
               val queue = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
@@ -396,9 +400,30 @@ jobs:
 
               fun load(st: Bitmap, tex: Bitmap?, mats: Map<Int, Mat>) {
                   synchronized(lock) {
-                      w = st.width; h = st.height
-                      val pix = IntArray(w * h)
-                      st.getPixels(pix, 0, w, 0, 0, w, h)
+                      val sw = st.width; val sh = st.height
+                      var pix = IntArray(sw * sh)
+                      st.getPixels(pix, 0, sw, 0, 0, sw, sh)
+                      var vc = 0
+                      for (c in pix) if ((c ushr 24) >= 128 && mats.containsKey(c and 0xFFFFFF)) vc++
+                      // very big ships are simulated on a coarser grid (same world size, fewer particles) so they stay smooth
+                      val sc = if (vc > 24000) 3 else if (vc > 8500) 2 else 1
+                      if (sc > 1) {
+                          val cw = (sw + sc - 1) / sc; val chh = (sh + sc - 1) / sc
+                          val cp = IntArray(cw * chh)
+                          for (cy in 0 until chh) for (cx in 0 until cw) {
+                              var best = 0
+                              for (t in 0 until sc * sc) {
+                                  val xx = cx * sc + (t % sc + sc / 2) % sc
+                                  val yy = cy * sc + (t / sc + sc / 2) % sc
+                                  if (xx >= sw || yy >= sh) continue
+                                  val c = pix[yy * sw + xx]
+                                  if ((c ushr 24) >= 128 && mats.containsKey(c and 0xFFFFFF)) { best = c; break }
+                              }
+                              cp[cy * cw + cx] = best
+                          }
+                          pix = cp; w = cw; h = chh
+                      } else { w = sw; h = sh }
+                      cell = sc.toFloat(); ww = w * cell; wh = h * cell
                       grid = IntArray(w * h) { -1 }
                       var cnt = 0
                       for (i in pix.indices) {
@@ -417,8 +442,8 @@ jobs:
                           val gi = grid[y * w + x]
                           if (gi < 0) continue
                           val m = mats[pix[y * w + x] and 0xFFFFFF]!!
-                          px[gi] = x - w / 2f
-                          py[gi] = (h - y).toFloat()
+                          px[gi] = (x - w / 2f) * cell
+                          py[gi] = (h - y).toFloat() * cell
                           qx[gi] = px[gi]; qy[gi] = py[gi]
                           gxI[gi] = x; gyI[gi] = y
                           alive[gi] = true; hasR[gi] = true; hasD[gi] = true
@@ -462,7 +487,7 @@ jobs:
                               val b = grid[yy * w + xx]
                               if (b < 0) continue
                               sa[ns] = a; sb[ns] = b; sk[ns] = k
-                              rest[ns] = if (k >= 2) 1.4142135f else 1f
+                              rest[ns] = (if (k >= 2) 1.4142135f else 1f) * cell
                               lim[ns] = 0.15f + 2.5f * (strength[a] + strength[b]) / 2f
                               sAlive[ns] = true
                               ns++
@@ -488,7 +513,7 @@ jobs:
                               }
                               if (!ok) continue
                               sa[ns] = a; sb[ns] = grid[yy * w + xx]; sk[ns] = 4 + j
-                              rest[ns] = L.toFloat()
+                              rest[ns] = L * cell
                               lim[ns] = 1e6f
                               sAlive[ns] = true
                               ns++
@@ -542,7 +567,7 @@ jobs:
                   val ay = sy / cnt
                   cenY = ay
                   if (avgY0.isNaN()) { if (frame >= 60) avgY0 = ay; return }
-                  if (!sinking && ((ay < avgY0 - max(6f, 0.08f * h) && fl > n / 50) || fl > n / 4)) sinking = true
+                  if (!sinking && ((ay < avgY0 - max(6f, 0.08f * wh) && fl > n / 50) || fl > n / 4)) sinking = true
               }
 
               private fun integrate(hh: Float) {
@@ -704,7 +729,7 @@ jobs:
                   for (i in 0 until cn) {
                       if (!alive[i]) continue
                       val x = gxI[i]; val y = gyI[i]
-                      var exx = 1f; var exy = 0f; var eyx = 0f; var eyy = 1f
+                      var exx = cell; var exy = 0f; var eyx = 0f; var eyy = cell
                       val r = if (x + 1 < w) grid[y * w + x + 1] else -1
                       val l = if (x > 0) grid[y * w + x - 1] else -1
                       val u = if (y > 0) grid[(y - 1) * w + x] else -1
@@ -800,7 +825,7 @@ jobs:
                       while (running) {
                           val t0 = System.nanoTime()
                           try {
-                              if (!paused) sim.step(1f / 60f)
+                              if (!paused && !sim.loading) sim.step(1f / 60f)
                           } catch (e: Throwable) {
                               act.report(e)
                               try { Thread.sleep(400) } catch (_: Throwable) {}
@@ -809,7 +834,7 @@ jobs:
                           }
                           val ms = (System.nanoTime() - t0) / 1000000L
                           sim.tune(ms)
-                          if (ms < 16) try { Thread.sleep(16 - ms) } catch (_: Throwable) {}
+                          try { Thread.sleep(max(2L, 16L - ms)) } catch (_: Throwable) {}
                       }
                   }.start()
               }
@@ -890,7 +915,8 @@ jobs:
                       val st = bmp("Ships/" + e.structure, true)
                       if (st == null) { act.toast("Could not load " + e.name); return }
                       val tex = try { e.texture?.let { bmp("Ships/$it", false) } } catch (_: Throwable) { null }
-                      sim.load(st, tex, mats)
+                      sim.loading = true
+                      try { sim.load(st, tex, mats) } finally { sim.loading = false }
                       shipName = e.name
                       fitCamera()
                   } catch (t: Throwable) {
@@ -899,9 +925,9 @@ jobs:
               }
 
               private fun fitCamera() {
-                  if (width > 0) scale = width * 0.9f / max(sim.w.toFloat(), 80f)
+                  if (width > 0) scale = width * 0.9f / max(sim.ww, 80f)
                   cx = 0f
-                  baseCy = max(sim.h * 0.3f, 12f)
+                  baseCy = max(sim.wh * 0.3f, 12f)
                   cy = baseCy
               }
 
@@ -915,7 +941,7 @@ jobs:
 
               override fun onDraw(c: Canvas) {
                   val w = width.toFloat(); val h = height.toFloat()
-                  if (follow && !paused) cy += (min(baseCy, sim.cenY + sim.h * 0.1f) - cy) * 0.04f
+                  if (follow && !paused) cy += (min(baseCy, sim.cenY + sim.wh * 0.1f) - cy) * 0.04f
                   val sk = sim.sinking
                   if (sk && !wasSinking) act.startFarewell()
                   wasSinking = sk
@@ -2763,8 +2789,8 @@ jobs:
           # farewell music: put your 3 tracks in a folder called "farewell" in the repo (mp3/wav/ogg all work)
           shopt -s nullglob nocaseglob
           for f in farewell/*.mp3 farewell/*.wav farewell/*.ogg farewell/*.m4a farewell/*.aac farewell/*.flac farewell/*.opus *.mp3 *.wav *.ogg *.m4a *.aac *.flac *.opus; do
-            b=$(basename "$f" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '_')
-            cp "$f" "$P/assets/Data/Farewell/$b"
+            b="${f##*/}"; b="${b,,}"; b="${b//[^a-z0-9._-]/_}"
+            cp "$f" "$P/assets/Data/Farewell/$b" || echo "could not copy $f"
           done
           shopt -u nocaseglob
           ls -la "$P/assets/Data/Farewell" || true
