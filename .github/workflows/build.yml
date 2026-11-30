@@ -70,7 +70,7 @@ jobs:
 
               // keep game assets uncompressed so music/sounds can be streamed straight from the APK
               androidResources {
-                  noCompress 'flac', 'wav', 'mp3', 'ogg', 'json', 'png', 'jpg', 'shp', 'dat'
+                  noCompress 'flac', 'wav', 'mp3', 'ogg', 'm4a', 'aac', 'opus', 'mp4', '3gp', 'json', 'png', 'jpg', 'shp', 'dat'
               }
 
               lint {
@@ -157,6 +157,7 @@ jobs:
               private val brk = ArrayList<Int>()
               private val boom = ArrayList<Int>()
               private var farewell: MediaPlayer? = null
+              private var errDlg: AlertDialog? = null
               private var lastFw = -1
 
               override fun onCreate(b: Bundle?) {
@@ -190,6 +191,24 @@ jobs:
                   return sw.toString()
               }
 
+              fun report(e: Throwable) {
+                  runOnUiThread {
+                      try {
+                          if (errDlg?.isShowing == true) return@runOnUiThread
+                          try { File(getExternalFilesDir(null), "last_error.txt").writeText(trace(e)) } catch (_: Throwable) {}
+                          val t = trace(e)
+                          errDlg = AlertDialog.Builder(this).setTitle("Recovered from an error").setMessage(t.take(3000))
+                              .setPositiveButton("Share") { _, _ ->
+                                  val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t)
+                                  startActivity(Intent.createChooser(i, "Share error log"))
+                              }
+                              .setNegativeButton("Close", null).show()
+                      } catch (_: Throwable) {}
+                  }
+              }
+
+              fun toast(m: String) { runOnUiThread { try { android.widget.Toast.makeText(this, m, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {} } }
+
               private fun showLog(t: String) {
                   AlertDialog.Builder(this).setTitle("Error log").setMessage(t.take(4000))
                       .setPositiveButton("Share") { _, _ ->
@@ -215,29 +234,56 @@ jobs:
                   }
               }
 
+              private val audioExt = arrayOf(".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus", ".mp4", ".3gp")
+              private var noFwWarned = false
+
               fun startFarewell() {
                   try {
                       if (farewell != null) return
-                      val list = assets.list("Data/Farewell") ?: emptyArray()
-                      if (list.isEmpty()) return
-                      var i = (0 until list.size).random()
+                      val list = (assets.list("Data/Farewell") ?: emptyArray()).filter { n -> audioExt.any { n.lowercase().endsWith(it) } }
+                      if (list.isEmpty()) {
+                          if (!noFwWarned) { noFwWarned = true; toast("No farewell tracks in the app. Put your mp3s in a 'farewell' folder in the repo.") }
+                          return
+                      }
+                      var i = list.indices.random()
                       if (list.size > 1 && i == lastFw) i = (i + 1) % list.size
                       lastFw = i
-                      val afd = assets.openFd("Data/Farewell/" + list[i])
+                      val name = list[i]
                       val m = MediaPlayer()
-                      m.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                      afd.close()
-                      m.setVolume(1f, 1f)
-                      m.setOnCompletionListener { mp ->
-                          try { mp.release() } catch (_: Exception) {}
-                          farewell = null
-                          try { music?.start() } catch (_: Exception) {}
+                      try {
+                          m.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                          try {
+                              val afd = assets.openFd("Data/Farewell/$name")
+                              m.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                              afd.close()
+                          } catch (_: Exception) {
+                              // compressed asset: copy to cache and play from a normal file
+                              val f = File(cacheDir, "fw_$name")
+                              if (!f.exists() || f.length() == 0L) assets.open("Data/Farewell/$name").use { ins -> f.outputStream().use { o -> ins.copyTo(o) } }
+                              m.setDataSource(f.absolutePath)
+                          }
+                          m.setVolume(1f, 1f)
+                          m.setOnCompletionListener { mp ->
+                              try { mp.release() } catch (_: Exception) {}
+                              if (farewell === mp) farewell = null
+                              try { music?.start() } catch (_: Exception) {}
+                          }
+                          m.setOnErrorListener { mp, _, _ ->
+                              try { mp.release() } catch (_: Exception) {}
+                              if (farewell === mp) farewell = null
+                              try { music?.start() } catch (_: Exception) {}
+                              true
+                          }
+                          m.prepare()
+                      } catch (e: Throwable) {
+                          try { m.release() } catch (_: Throwable) {}
+                          toast("Farewell track could not be played: $name")
+                          return
                       }
-                      m.prepare()
                       try { music?.pause() } catch (_: Exception) {}
                       m.start()
                       farewell = m
-                  } catch (_: Exception) {}
+                  } catch (e: Throwable) { toast("Farewell music error: " + e.message) }
               }
 
               fun stopFarewell() {
@@ -309,6 +355,7 @@ jobs:
               var gxI = IntArray(0); var gyI = IntArray(0)
               var rv = FloatArray(0); var rc = IntArray(0); var quads = 0
               var dirty = true
+              var nsShort = 0
 
               val rlock = Any()
               val queue = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
@@ -321,7 +368,7 @@ jobs:
               fun post(r: () -> Unit) { queue.add(r) }
               fun release() { queue.add(releaseCmd) }
               fun tune(ms: Long) {
-                  if (ms > 14) { iterLimit = max(3, iterLimit - 2); tuneCount = 0 }
+                  if (ms > 14) { iterLimit = max(5, iterLimit - 1); tuneCount = 0 }
                   else if (ms < 8) { tuneCount++; if (tuneCount >= 60) { tuneCount = 0; iterLimit = min(20, iterLimit + 1) } }
                   else tuneCount = 0
               }
@@ -400,7 +447,7 @@ jobs:
                           val k = if (sumB > 0f) (n / sumB).coerceIn(0.5f, 8f) else 1f
                           for (i in 0 until n) buoy[i] *= k
                       }
-                      val maxS = n * 4 + 4
+                      val maxS = n * 8 + 8
                       sa = IntArray(maxS); sb = IntArray(maxS); sk = IntArray(maxS)
                       rest = FloatArray(maxS); lim = FloatArray(maxS); sAlive = BooleanArray(maxS)
                       ns = 0
@@ -421,6 +468,32 @@ jobs:
                               ns++
                           }
                       }
+                      nsShort = ns
+                      // long beams (4px and 8px, horizontal + vertical) make the hull stiff like real steel
+                      val lL = intArrayOf(4, 4, 8, 8)
+                      val lH = booleanArrayOf(true, false, true, false)
+                      for (y in 0 until h) for (x in 0 until w) {
+                          val a = grid[y * w + x]
+                          if (a < 0) continue
+                          for (j in 0..3) {
+                              val L = lL[j]
+                              val xx = if (lH[j]) x + L else x
+                              val yy = if (lH[j]) y else y + L
+                              if (xx >= w || yy >= h) continue
+                              var ok = true
+                              for (t in 1..L) {
+                                  val ix = if (lH[j]) x + t else x
+                                  val iy = if (lH[j]) y else y + t
+                                  if (grid[iy * w + ix] < 0) { ok = false; break }
+                              }
+                              if (!ok) continue
+                              sa[ns] = a; sb[ns] = grid[yy * w + xx]; sk[ns] = 4 + j
+                              rest[ns] = L.toFloat()
+                              lim[ns] = 1e6f
+                              sAlive[ns] = true
+                              ns++
+                          }
+                      }
                       time = 0f; gIdx = -1; dirty = true
                       frame = 0; avgY0 = Float.NaN; sinking = false; cenY = 0f
                       for (sn in snaps) sn.n = 0
@@ -436,7 +509,7 @@ jobs:
                       time += dt
                       val sub = 2
                       val hh = dt / sub
-                      val iters = min(iterLimit, (1600000 / (max(ns, 1) * sub)).coerceIn(4, 20))
+                      val iters = min(iterLimit, (1400000 / (max(ns, 1) * sub)).coerceIn(5, 20))
                       for (s in 0 until sub) {
                           integrate(hh)
                           for (iter in 0 until iters) {
@@ -469,14 +542,14 @@ jobs:
                   val ay = sy / cnt
                   cenY = ay
                   if (avgY0.isNaN()) { if (frame >= 60) avgY0 = ay; return }
-                  if (!sinking && ay < avgY0 - max(10f, 0.12f * h) && fl > n / 50) sinking = true
+                  if (!sinking && ((ay < avgY0 - max(6f, 0.08f * h) && fl > n / 50) || fl > n / 4)) sinking = true
               }
 
               private fun integrate(hh: Float) {
                   val gdt = hh * hh
                   for (i in 0 until n) {
                       if (!alive[i]) continue
-                      if (px[i].isNaN() || py[i].isNaN()) { alive[i] = false; dirty = true; continue }
+                      if (!(px[i] > -100000f && px[i] < 100000f && py[i] > -100000f && py[i] < 100000f)) { alive[i] = false; dirty = true; continue }
                       var vx = (px[i] - qx[i]) * 0.9995f
                       var vy = (py[i] - qy[i]) * 0.9995f
                       var ay = -g
@@ -518,6 +591,7 @@ jobs:
 
               private fun breakSpring(s: Int) {
                   sAlive[s] = false
+                  if (sk[s] >= 4) return
                   broken[sa[s]]++; broken[sb[s]]++
                   if (sk[s] == 0) hasR[sa[s]] = false
                   if (sk[s] == 1) hasD[sa[s]] = false
@@ -525,13 +599,32 @@ jobs:
                   breaks++
               }
 
+              private fun chainOk(s: Int): Boolean {
+                  val a = sa[s]
+                  if (!alive[a] || !alive[sb[s]]) return false
+                  val k = sk[s]
+                  val horiz = (k == 4 || k == 6)
+                  val L = if (k < 6) 4 else 8
+                  val x = gxI[a]; val y = gyI[a]
+                  for (t in 0 until L) {
+                      val i = if (horiz) grid[y * w + x + t] else grid[(y + t) * w + x]
+                      if (i < 0 || !alive[i] || !(if (horiz) hasR[i] else hasD[i])) return false
+                  }
+                  return true
+              }
+
               private fun checkBreaks() {
-                  for (s in 0 until ns) {
+                  for (s in 0 until nsShort) {
                       if (!sAlive[s]) continue
                       val a = sa[s]; val b = sb[s]
                       val dx = px[b] - px[a]; val dy = py[b] - py[a]
                       val d = sqrt(dx * dx + dy * dy)
                       if (d / rest[s] - 1f > lim[s]) breakSpring(s)
+                  }
+                  if ((frame and 3) == 0) {
+                      for (s in nsShort until ns) {
+                          if (sAlive[s] && !chainOk(s)) sAlive[s] = false
+                      }
                   }
               }
 
@@ -539,7 +632,7 @@ jobs:
                   for (i in 0 until n) {
                       if (alive[i] && broken[i] > 0 && py[i] < surf(px[i])) water[i] = min(1f, water[i] + 0.5f * dt)
                   }
-                  for (s in 0 until ns) {
+                  for (s in 0 until nsShort) {
                       if (!sAlive[s]) continue
                       val a = sa[s]; val b = sb[s]
                       val wa = water[a]; val wb = water[b]
@@ -628,6 +721,7 @@ jobs:
                       else if (okD) { eyx = px[i] - px[d]; eyy = py[i] - py[d] }
                       val hx = exx * 0.56f; val hy = exy * 0.56f
                       val vx = eyx * 0.56f; val vy = eyy * 0.56f
+                      if (hx != hx || hy != hy || vx != vx || vy != vy || px[i] != px[i] || py[i] != py[i]) continue
                       val o = k * 8
                       rv[o] = px[i] - hx + vx; rv[o + 1] = py[i] - hy + vy
                       rv[o + 2] = px[i] + hx + vx; rv[o + 3] = py[i] + hy + vy
@@ -705,10 +799,17 @@ jobs:
                   Thread {
                       while (running) {
                           val t0 = System.nanoTime()
-                          if (!paused) sim.step(1f / 60f)
+                          try {
+                              if (!paused) sim.step(1f / 60f)
+                          } catch (e: Throwable) {
+                              act.report(e)
+                              try { Thread.sleep(400) } catch (_: Throwable) {}
+                              act.runOnUiThread { try { loadShip(cur) } catch (_: Throwable) {} }
+                              try { Thread.sleep(400) } catch (_: Throwable) {}
+                          }
                           val ms = (System.nanoTime() - t0) / 1000000L
                           sim.tune(ms)
-                          if (ms < 16) Thread.sleep(16 - ms)
+                          if (ms < 16) try { Thread.sleep(16 - ms) } catch (_: Throwable) {}
                       }
                   }.start()
               }
@@ -720,7 +821,7 @@ jobs:
                   o.inScaled = false
                   if (raw) o.inPremultiplied = false
                   act.assets.open(path).use { BitmapFactory.decodeStream(it, null, o) }
-              } catch (e: Exception) { null }
+              } catch (e: Throwable) { null }
 
               private fun loadMaterials() {
                   val arr = JSONArray(act.assets.open("Data/materials.json").bufferedReader().readText())
@@ -785,11 +886,16 @@ jobs:
                   cur = i
                   act.stopFarewell(); wasSinking = false; follow = true
                   val e = ships[i]
-                  val st = bmp("Ships/" + e.structure, true) ?: return
-                  val tex = e.texture?.let { bmp("Ships/$it", false) }
-                  sim.load(st, tex, mats)
-                  shipName = e.name
-                  fitCamera()
+                  try {
+                      val st = bmp("Ships/" + e.structure, true)
+                      if (st == null) { act.toast("Could not load " + e.name); return }
+                      val tex = try { e.texture?.let { bmp("Ships/$it", false) } } catch (_: Throwable) { null }
+                      sim.load(st, tex, mats)
+                      shipName = e.name
+                      fitCamera()
+                  } catch (t: Throwable) {
+                      act.report(t)
+                  }
               }
 
               private fun fitCamera() {
@@ -835,12 +941,12 @@ jobs:
                   path.close()
                   c.drawPath(path, seaP)
                   c.drawRect(x0, sim.floorY - 400f, x1, sim.floorY, sandP)
-                  sim.prepare()
+                  try { sim.prepare() } catch (e: Throwable) { sim.quads = 0; act.report(e) }
                   var qs = 0
                   val qt = sim.quads
                   while (qs < qt) {
                       val cnt = min(8000, qt - qs)
-                      c.drawVertices(Canvas.VertexMode.TRIANGLES, cnt * 4 * 2, sim.rv, qs * 8, null, 0, sim.rc, qs * 4, idxPat, 0, cnt * 6, shipP)
+                      try { c.drawVertices(Canvas.VertexMode.TRIANGLES, cnt * 4 * 2, sim.rv, qs * 8, null, 0, sim.rc, qs * 4, idxPat, 0, cnt * 6, shipP) } catch (e: Throwable) { act.report(e); break }
                       qs += cnt
                   }
                   c.drawPath(path, seaF)
@@ -2655,8 +2761,13 @@ jobs:
           python3 gen_assets.py "$P/assets"
           python3 gen_ships.py "$P/assets/Ships"
           # farewell music: put your 3 tracks in a folder called "farewell" in the repo (mp3/wav/ogg all work)
-          shopt -s nullglob
-          for f in farewell/*.mp3 farewell/*.wav farewell/*.ogg *.mp3 *.wav; do cp "$f" "$P/assets/Data/Farewell/"; done
+          shopt -s nullglob nocaseglob
+          for f in farewell/*.mp3 farewell/*.wav farewell/*.ogg farewell/*.m4a farewell/*.aac farewell/*.flac farewell/*.opus *.mp3 *.wav *.ogg *.m4a *.aac *.flac *.opus; do
+            b=$(basename "$f" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '_')
+            cp "$f" "$P/assets/Data/Farewell/$b"
+          done
+          shopt -u nocaseglob
+          ls -la "$P/assets/Data/Farewell" || true
           echo "Farewell tracks found: $(ls "$P/assets/Data/Farewell" | wc -l)"
           cat > icon.py <<'EOF'
           import sys, os, glob
