@@ -1525,9 +1525,7 @@ jobs:
                   val y0 = height - barH() - s - g
                   when (b) {
                       0 -> hudR.set(width - 2 * s - 2 * g, y0, width - s - 2 * g, y0 + s)
-                      1 -> hudR.set(width - s - g, y0, width - g, y0 + s)
-                      2 -> hudR.set(g, y0 - s - g, g + s, y0 - g)
-                      else -> hudR.set(g, y0, g + s, y0 + s)
+                      else -> hudR.set(width - s - g, y0, width - g, y0 + s)
                   }
               }
 
@@ -1539,16 +1537,16 @@ jobs:
                       for (i in 0 until e.pointerCount) {
                           if (a == MotionEvent.ACTION_POINTER_UP && i == e.actionIndex) continue
                           val px = e.getX(i); val py = e.getY(i)
-                          for (bi in 0 until 4) {
+                          for (bi in 0 until 2) {
                               hudRect(bi)
                               if (hudR.contains(px, py)) {
                                   hit = true
-                                  when (bi) { 0 -> vx -= 1f; 1 -> vx += 1f; 2 -> vy += 1f; else -> vy -= 1f }
+                                  when (bi) { 0 -> vx -= 1f; else -> vx += 1f }
                               }
                           }
                       }
                   }
-                  if (hit) { sim.ctrlX = vx.coerceIn(-1f, 1f); sim.ctrlY = vy.coerceIn(-1f, 1f); hudHeld = true; return true }
+                  if (hit) { sim.ctrlX = vx.coerceIn(-1f, 1f); sim.ctrlY = 0f; hudHeld = true; return true }
                   if (hudHeld) { sim.ctrlX = 0f; sim.ctrlY = 0f; hudHeld = false; return true }
                   return false
               }
@@ -1671,10 +1669,10 @@ jobs:
                       c.drawText(labels[i], i * bw + bw / 2f, h - bh / 2f + txtP.textSize / 3f, txtP)
                   }
                   if (sim.engines > 0) {
-                      val arrows = arrayOf("<", ">", "^", "v")
-                      for (bi in 0 until 4) {
+                      val arrows = arrayOf("<", ">")
+                      for (bi in 0 until 2) {
                           hudRect(bi)
-                          val on = when (bi) { 0 -> sim.ctrlX < 0f; 1 -> sim.ctrlX > 0f; 2 -> sim.ctrlY > 0f; else -> sim.ctrlY < 0f }
+                          val on = when (bi) { 0 -> sim.ctrlX < 0f; else -> sim.ctrlX > 0f }
                           btnP.color = if (on) 0xCC2E7DD1.toInt() else 0x88000000.toInt()
                           c.drawRoundRect(hudR, 14f * dens, 14f * dens, btnP)
                           c.drawText(arrows[bi], hudR.centerX(), hudR.centerY() + txtP.textSize / 3f, txtP)
@@ -2497,8 +2495,10 @@ jobs:
                               val rc = Color.parseColor(o.optString("rc", o.getString("key"))) and 0xFFFFFF
                               elecMap[key] = El(name, o.optInt("type", 6), key, o.optDouble("hp", 0.0).toFloat(), o.optInt("dx", 1), o.optInt("dy", 0), o.optBoolean("jet", false))
                               instMap[key] = o.optBoolean("inst", false)
-                              elecIdx[key] = elecMats.size
-                              elecMats.add(Mat(name, 0.1f, false, rc, 0.85f, key))
+                              if (o.optInt("dy", 0) == 0) {   // side view: no up/down engines in the palette
+                                  elecIdx[key] = elecMats.size
+                                  elecMats.add(Mat(name, 0.1f, false, rc, 0.85f, key))
+                              }
                           } catch (_: Throwable) {}
                       }
                   } catch (_: Throwable) {}
@@ -2752,7 +2752,8 @@ jobs:
           val modPowIdx = ArrayList<Int>()
           private val REQ_HORN = 703
           private var pendingHornName = ""
-          private val powerKinds = arrayOf("Generator", "Cable", "Lamp", "Engine (left/right)", "Engine (up/down)", "Jet up", "Jet down", "Jet left", "Jet right")
+          private val powerKinds = arrayOf("Generator", "Cable", "Lamp", "Engine (left/right)", "Jet left", "Jet right")
+          private val powerKindCodes = intArrayOf(0, 1, 2, 3, 7, 8)
           
           private fun modRoot(): File = File(store.obbDir, "Mods")
           
@@ -2867,7 +2868,7 @@ jobs:
                       val oldSc: String? = if (f.exists()) { try { org.json.JSONObject(f.readText()).getString("sc") } catch (_: Throwable) { null } } else null
                       val sc = oldSc ?: String.format("#%06X", freeColorKey("P" + nm))
                       val o = org.json.JSONObject()
-                      o.put("name", nm); o.put("kind", sp.selectedItemPosition); o.put("hp", hp.progress * 20)
+                      o.put("name", nm); o.put("kind", powerKindCodes[sp.selectedItemPosition.coerceIn(0, powerKindCodes.size - 1)]); o.put("hp", hp.progress * 20)
                       o.put("color", String.format("#%06X", rc)); o.put("sc", sc)
                       f.writeText(o.toString())
                       modSaved("Power part '" + nm + "' saved")
@@ -5003,6 +5004,184 @@ jobs:
           EOF
           python3 gen_assets.py "$P/assets"
           python3 gen_materials.py "$P/assets"
+          cat > gen_power_ships.py <<'EOF'
+          import sys, os, json
+          from PIL import Image, ImageDraw
+
+          # Powered ships: every ship has an electrical layer (generator -> cable -> engines, plus lamps) so the
+          # power system, the engine status text and the left/right sail buttons work as soon as the ship loads.
+          A = sys.argv[1]
+          OUT = A + '/Ships'
+          os.makedirs(OUT, exist_ok=True)
+          els = json.load(open(A + '/Data/electrical.json'))
+
+          def rgbk(k):
+              k = k.lstrip('#')
+              return tuple(int(k[i:i + 2], 16) for i in (0, 2, 4))
+
+          def pick(pred, key=None):
+              c = [e for e in els if pred(e)]
+              if not c: return None
+              if key: c.sort(key=key)
+              return c[0]
+
+          GEN = pick(lambda e: e['type'] == 2, key=lambda e: 0 if e['name'] == 'Generator' else 1)
+          CAB = pick(lambda e: e['type'] == 1, key=lambda e: 0 if e['name'] == 'Electrical Cable' else 1)
+          LAMP = pick(lambda e: e['type'] == 3, key=lambda e: 0 if 'Porthole' in e['name'] else 1)
+
+          def engine(hp):
+              c = [e for e in els if e['type'] == 4 and not e['jet'] and e['dx'] != 0 and e['dy'] == 0 and e['hp'] > 0]
+              return min(c, key=lambda e: abs(e['hp'] - hp)) if c else None
+
+          def S(h, rgb): return (h, tuple(rgb) + (255,))
+          HULL_STEEL = S('A0A0A0', (105, 112, 125)); HULL_BLACK = S('333333', (38, 40, 46)); HULL_RED = S('A71000', (165, 28, 22))
+          HULL_BLUE = S('22437B', (32, 60, 112)); HULL_WHITE = S('E0E0E0', (232, 234, 238)); HULL_GREY = S('555555', (92, 98, 106))
+          HULL_NAVY = S('1B3261', (30, 40, 62)); HULL_GREEN = S('5A9B00', (58, 110, 70))
+          ST_STEEL = S('909090', (128, 134, 144)); ST_LIGHT = S('D8D8D8', (205, 208, 214)); ST_WHITE = S('EFEFEF', (242, 242, 246))
+          ST_BLACK = S('262626', (30, 30, 34)); ST_RED = S('D80E00', (196, 34, 24)); ST_YEL = S('D29800', (214, 160, 30))
+          ST_DGREY = S('444444', (70, 74, 80)); ST_BLUE = S('2D58A0', (45, 90, 160)); ST_ORANGE = S('F26500', (230, 110, 30))
+
+          class Canvas:
+              def __init__(s, W, H):
+                  s.W, s.H = W, H
+                  s.S = Image.new('RGB', (W, H), (255, 255, 255))
+                  s.T = Image.new('RGBA', (W, H), (0, 0, 0, 0))
+                  s.E = Image.new('RGB', (W, H), (255, 255, 255))
+              def Y(s, y): return s.H - 1 - int(round(y))
+              def solid(s, x, yy): return s.S.getpixel((x, yy)) != (255, 255, 255)
+              def px(s, x, y, st, tex=None):
+                  x = int(round(x)); yy = s.Y(y)
+                  if 0 <= x < s.W and 0 <= yy < s.H:
+                      s.S.putpixel((x, yy), tuple(int(st[0][i:i + 2], 16) for i in (0, 2, 4)))
+                      s.T.putpixel((x, yy), tex if tex else st[1])
+              def tpx(s, x, y, rgba):
+                  x = int(round(x)); yy = s.Y(y)
+                  if 0 <= x < s.W and 0 <= yy < s.H and s.solid(x, yy): s.T.putpixel((x, yy), rgba)
+              def rect(s, x0, y0, x1, y1, st, tex=None):
+                  for x in range(int(x0), int(x1) + 1):
+                      for y in range(int(y0), int(y1) + 1): s.px(x, y, st, tex)
+              def line(s, x0, y0, x1, y1, st):
+                  n = int(max(abs(x1 - x0), abs(y1 - y0))) * 2 + 1
+                  for i in range(n + 1):
+                      t = i / n; s.px(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, st)
+              def epx(s, x, y, part):
+                  x = int(round(x)); yy = s.Y(y)
+                  if part and 0 <= x < s.W and 0 <= yy < s.H and s.solid(x, yy): s.E.putpixel((x, yy), rgbk(part['key']))
+              def windows(s, x0, x1, y, gap=3, rows=1, rowgap=3, col=(255, 240, 170, 255)):
+                  for r in range(rows):
+                      for x in range(int(x0), int(x1) + 1, gap): s.tpx(x, y + r * rowgap, col)
+              def save(s, name, title):
+                  s.S.save(os.path.join(OUT, name + '_structure.png')); s.T.save(os.path.join(OUT, name + '_texture.png'))
+                  s.E.save(os.path.join(OUT, name + '_electrical.png'))
+                  json.dump({'structure_image': name + '_structure.png', 'texture_image': name + '_texture.png',
+                             'electrical_image': name + '_electrical.png', 'ship_name': title, 'offset': {'x': 0.0, 'y': 0.0}},
+                            open(os.path.join(OUT, title + '.shp'), 'w'))
+
+          def hull(c, x0, x1, deck, st, bow=0.85, stern=0.3, bl=0.16, sl=0.12, sheer=2):
+              bots = {}
+              for x in range(x0, x1 + 1):
+                  t = (x - x0) / float(x1 - x0)
+                  b = deck * bow * max(0.0, (t - (1 - bl)) / bl) ** 1.7 + deck * stern * max(0.0, (sl - t) / sl) ** 2
+                  top = deck + sheer * (abs(2 * t - 1) ** 2)
+                  bots[x] = int(round(b))
+                  for y in range(int(round(b)), int(round(top)) + 1): c.px(x, y, st)
+              return bots
+
+          def cabin(c, x0, x1, y0, h, st, win=True, rows=1):
+              c.rect(x0, y0, x1, y0 + h - 1, st)
+              if win: c.windows(x0 + 2, x1 - 2, y0 + h - 4, 3, rows, 4, (120, 200, 255, 255))
+
+          def funnel(c, x, y0, w, h, st, cap=ST_BLACK):
+              c.rect(x, y0, x + w - 1, y0 + h - 1, st); c.rect(x, y0 + h - 3, x + w - 1, y0 + h - 1, cap)
+
+          def mast(c, x, y0, y1, st=ST_DGREY):
+              c.rect(x, y0, x, y1, st)
+
+          def power(c, x0, L, deck, bots, n_eng, hp):
+              eng = engine(hp)
+              cy = max(5, int(deck * 0.62))
+              xs = [x0 + 9 + 4 * i for i in range(n_eng)]
+              gx = xs[-1] + 6
+              for x in range(gx, gx + 4):
+                  for y in (cy - 2, cy - 1): c.epx(x, y, GEN)
+              xb = x0 + L - 16
+              for x in range(xs[0], xb + 1): c.epx(x, cy, CAB)
+              for ex in xs:
+                  ye = bots.get(ex, 0) + 3
+                  if ye >= cy: ye = cy - 2
+                  for y in range(ye + 1, cy): c.epx(ex, y, CAB)
+                  c.epx(ex, ye, eng)
+              for x in range(gx + 8, xb, 9): c.epx(x, cy + 1, LAMP)
+
+          M = 6   # margin
+
+          def tug():
+              L, deck = 92, 12
+              c = Canvas(L + 2 * M, deck + 28)
+              bots = hull(c, M, M + L - 1, deck, HULL_RED, bow=0.6)
+              cabin(c, M + 34, M + 60, deck + 1, 9, ST_WHITE, True, 1)
+              cabin(c, M + 40, M + 54, deck + 10, 7, ST_WHITE, True, 1)
+              funnel(c, M + 28, deck + 1, 6, 15, ST_BLACK, ST_RED)
+              mast(c, M + 47, deck + 17, deck + 24); c.rect(M + L - 5, deck - 4, M + L - 1, deck - 1, ST_BLACK)
+              power(c, M, L, deck, bots, 2, 600); c.save('power_tug', 'Harbor Tug [Power]')
+
+          def ferry():
+              L, deck = 170, 16
+              c = Canvas(L + 2 * M, deck + 36)
+              bots = hull(c, M, M + L - 1, deck, HULL_BLUE)
+              cabin(c, M + 16, M + L - 22, deck + 1, 9, ST_WHITE, True, 2)
+              cabin(c, M + 28, M + L - 40, deck + 10, 9, ST_WHITE, True, 2)
+              cabin(c, M + L - 78, M + L - 52, deck + 19, 7, ST_LIGHT, True, 1)
+              funnel(c, M + 52, deck + 19, 8, 11, ST_ORANGE); funnel(c, M + 70, deck + 19, 8, 11, ST_ORANGE)
+              mast(c, M + L - 66, deck + 26, deck + 33)
+              power(c, M, L, deck, bots, 2, 1000); c.save('power_ferry', 'Coastal Ferry [Power]')
+
+          def freighter():
+              L, deck = 214, 20
+              c = Canvas(L + 2 * M, deck + 50)
+              bots = hull(c, M, M + L - 1, deck, HULL_GREY, bow=0.8)
+              cols = [(196, 34, 24, 255), (45, 90, 160, 255), (214, 160, 30, 255), (230, 110, 30, 255), (70, 140, 90, 255)]
+              k = 0
+              for x in range(M + 62, M + L - 30, 10):
+                  for lay in range(3):
+                      col = cols[(k + lay * 2) % len(cols)]
+                      c.rect(x, deck + 1 + lay * 7, x + 9, deck + 7 + lay * 7, ST_STEEL, col)
+                  k += 1
+              cabin(c, M + 16, M + 44, deck + 1, 12, ST_WHITE, True, 2)
+              cabin(c, M + 22, M + 40, deck + 13, 8, ST_WHITE, True, 1)
+              funnel(c, M + 26, deck + 21, 8, 10, ST_BLACK, ST_BLUE); mast(c, M + 31, deck + 31, deck + 38)
+              power(c, M, L, deck, bots, 3, 1000); c.save('power_freighter', 'Electric Freighter [Power]')
+
+          def patrol():
+              L, deck = 112, 11
+              c = Canvas(L + 2 * M, deck + 30)
+              bots = hull(c, M, M + L - 1, deck, HULL_NAVY, bow=0.95, stern=0.2)
+              cabin(c, M + 48, M + 80, deck + 1, 8, ST_STEEL, True, 1)
+              cabin(c, M + 56, M + 72, deck + 9, 6, ST_STEEL, True, 1)
+              mast(c, M + 64, deck + 15, deck + 24); c.rect(M + 60, deck + 20, M + 68, deck + 20, ST_STEEL)
+              c.rect(M + L - 30, deck + 1, M + L - 22, deck + 4, ST_DGREY); c.rect(M + L - 22, deck + 3, M + L - 14, deck + 3, ST_DGREY)
+              power(c, M, L, deck, bots, 3, 1000); c.save('power_patrol', 'Patrol Cutter [Power]')
+
+          def research():
+              L, deck = 140, 15
+              c = Canvas(L + 2 * M, deck + 34)
+              bots = hull(c, M, M + L - 1, deck, HULL_WHITE, bow=0.8)
+              cabin(c, M + 76, M + 118, deck + 1, 10, ST_ORANGE, True, 2)
+              cabin(c, M + 88, M + 112, deck + 11, 8, ST_WHITE, True, 1)
+              funnel(c, M + 70, deck + 1, 6, 16, ST_YEL, ST_BLACK); mast(c, M + 100, deck + 19, deck + 28)
+              c.line(M + 14, deck + 1, M + 14, deck + 20, ST_YEL); c.line(M + 14, deck + 20, M + 34, deck + 20, ST_YEL)
+              c.line(M + 34, deck + 20, M + 34, deck + 8, ST_YEL); c.rect(M + 12, deck + 1, M + 36, deck + 4, ST_YEL)
+              power(c, M, L, deck, bots, 2, 600); c.save('power_research', 'Research Vessel [Power]')
+
+          if not (GEN and CAB and LAMP and engine(1000)):
+              print('power ships skipped: no generator / cable / lamp / engine parts in electrical.json')
+          else:
+              for f in (tug, ferry, freighter, patrol, research):
+                  try: f()
+                  except Exception as ex: print('power ship failed:', f.__name__, ex)
+              print('power ships generated')
+          EOF
+          python3 gen_power_ships.py "$P/assets"
           # (generated ships removed: only real Floating Sandbox ships are packed)
                     # farewell music: ANY audio file in the repo is picked up - any folder, any file name, any format.
           # Files inside a folder whose name contains "farewell" are taken whatever their extension is.
