@@ -2667,6 +2667,8 @@ jobs:
                   if (prefs.getBoolean("askedStorage", false)) return
                   prefs.edit().putBoolean("askedStorage", true).apply()
                   if (android.os.Build.VERSION.SDK_INT >= 30) {
+                      val declared = try { packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.GET_PERMISSIONS).requestedPermissions?.contains("android.permission.MANAGE_EXTERNAL_STORAGE") == true } catch (_: Throwable) { false }
+                      if (!declared) return
                       toast("Please allow 'All files access' so your ships and mods stay on the phone after uninstalling")
                       startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + packageName)))
                   } else {
@@ -5173,10 +5175,29 @@ jobs:
               c.line(M + 34, deck + 20, M + 34, deck + 8, ST_YEL); c.rect(M + 12, deck + 1, M + 36, deck + 4, ST_YEL)
               power(c, M, L, deck, bots, 2, 600); c.save('power_research', 'Research Vessel [Power]')
 
+          def carpathia():
+              # Cunard-style liner: black hull, white upperworks, ONE tall red funnel with a black top, two masts with cargo derricks
+              L, deck = 190, 17
+              c = Canvas(L + 2 * M, deck + 52)
+              bots = hull(c, M, M + L - 1, deck, HULL_BLACK, bow=0.9, bl=0.15)
+              c.rect(M + L - 36, deck + 1, M + L - 8, deck + 5, HULL_BLACK)      # forecastle
+              c.rect(M + 6, deck + 1, M + 30, deck + 4, HULL_BLACK)               # poop deck
+              c.windows(M + 16, M + L - 30, deck - 4, 6, 1, 3, (235, 230, 205, 255))   # hull portholes
+              cabin(c, M + 54, M + L - 62, deck + 1, 9, ST_WHITE, True, 2)
+              cabin(c, M + 64, M + L - 76, deck + 10, 8, ST_WHITE, True, 1)
+              for x in range(M + 68, M + L - 80, 8): c.rect(x, deck + 18, x + 5, deck + 19, ST_STEEL, (215, 215, 220, 255))   # lifeboats
+              cabin(c, M + L - 96, M + L - 78, deck + 18, 6, ST_WHITE, True, 1)  # bridge / wheelhouse
+              c.rect(M + 84, deck + 18, M + 96, deck + 41, ST_RED, (205, 55, 25, 255)); c.rect(M + 84, deck + 37, M + 96, deck + 41, ST_BLACK)
+              mast(c, M + L - 46, deck + 1, deck + 46); mast(c, M + 34, deck + 1, deck + 42)
+              c.rect(M + L - 51, deck + 38, M + L - 41, deck + 38, ST_DGREY); c.rect(M + 29, deck + 34, M + 39, deck + 34, ST_DGREY)
+              c.line(M + L - 46, deck + 16, M + L - 26, deck + 7, ST_DGREY); c.line(M + 34, deck + 14, M + 50, deck + 6, ST_DGREY)
+              c.rect(M + L - 40, deck + 1, M + L - 38, deck + 2, ST_DGREY); c.rect(M + 42, deck + 1, M + 46, deck + 2, ST_DGREY)   # cargo hatches
+              power(c, M, L, deck, bots, 3, 1000); c.save('power_carpathia', 'RMS Carpathia [Power]')
+
           if not (GEN and CAB and LAMP and engine(1000)):
               print('power ships skipped: no generator / cable / lamp / engine parts in electrical.json')
           else:
-              for f in (tug, ferry, freighter, patrol, research):
+              for f in (tug, ferry, freighter, patrol, research, carpathia):
                   try: f()
                   except Exception as ex: print('power ship failed:', f.__name__, ex)
               print('power ships generated')
@@ -5290,3 +5311,89 @@ jobs:
         with:
           name: ${{ env.APK_NAME }}-apk
           path: ${{ env.APK_NAME }}.apk
+
+      - name: Build Google Play bundle (AAB)
+        id: aab
+        continue-on-error: true
+        env:
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+        run: |
+          set -o pipefail
+          (
+          set -e
+          if [ -z "$UPLOAD_KEY_PASSWORD" ]; then
+            echo "::error::Create a repository secret named UPLOAD_KEY_PASSWORD (any password you choose, 8+ characters), then run this workflow again."
+            exit 1
+          fi
+          # ---- upload key: repo secret, else upload.jks in the repo root, else make a new one
+          KS="$GITHUB_WORKSPACE/upload.jks"
+          if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
+            echo "$UPLOAD_KEYSTORE_BASE64" | base64 -d > "$KS"
+          elif [ ! -f "$KS" ]; then
+            mkdir -p upload-key-new
+            keytool -genkeypair -keystore upload-key-new/upload.jks -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$UPLOAD_KEY_PASSWORD" -keypass "$UPLOAD_KEY_PASSWORD" -dname "CN=${APP_NAME}, O=${APP_NAME}, C=US"
+            base64 -w0 upload-key-new/upload.jks > upload-key-new/upload.jks.base64.txt
+            KS="$GITHUB_WORKSPACE/upload-key-new/upload.jks"
+            echo "::warning::A NEW upload key was created. Download the UPLOAD-KEY-keep-this-safe artifact and keep it: Google Play needs the same key for every update."
+          fi
+          # ---- separate copy of the project for Google Play (the APK build above is left untouched)
+          rm -rf android-play
+          rsync -a --exclude build --exclude .gradle android/ android-play/
+          # Google Play now requires target API 36 -> newer Android Gradle Plugin + Gradle
+          sed -i "s/version '8.5.2'/version '8.9.1'/" android-play/build.gradle
+          sed -i "s/compileSdk 34/compileSdk 36/; s/targetSdk 34/targetSdk 36/; s/versionCode 1/versionCode ${GITHUB_RUN_NUMBER}/" android-play/app/build.gradle
+          # Play build: no "all files access" permission, and keep the classic Back button handling
+          MAN=android-play/app/src/main/AndroidManifest.xml
+          sed -i '/MANAGE_EXTERNAL_STORAGE/d' "$MAN"
+          sed -i 's|<application|<application android:enableOnBackInvokedCallback="false"|' "$MAN"
+          cat >> android-play/app/build.gradle <<'GRADLE'
+          android.signingConfigs.create("upload") {
+              storeFile file(System.getenv("UPLOAD_KEYSTORE"))
+              storePassword System.getenv("UPLOAD_KEY_PASSWORD")
+              keyAlias "upload"
+              keyPassword System.getenv("UPLOAD_KEY_PASSWORD")
+          }
+          android.buildTypes.release.signingConfig = android.signingConfigs.upload
+          GRADLE
+          curl -fsSL -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-8.11.1-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          UPLOAD_KEYSTORE="$KS" "$RUNNER_TEMP/gradle-8.11.1/bin/gradle" -p android-play bundleRelease --stacktrace --no-daemon
+          cp android-play/app/build/outputs/bundle/release/app-release.aab "${APK_NAME}.aab"
+          jarsigner -verify "${APK_NAME}.aab" > "$RUNNER_TEMP/verify.txt" 2>&1 || true
+          tail -n 3 "$RUNNER_TEMP/verify.txt"
+          ) 2>&1 | tee aab.log
+
+      - name: Create AAB error log
+        if: steps.aab.outcome == 'failure'
+        run: |
+          {
+            echo "===== AAB BUILD FAILED - ERROR SUMMARY ====="
+            grep -n -E "error:|^e: |FAILED|What went wrong|Exception|ERROR|::error::" aab.log | head -80 || true
+            echo
+            echo "===== FULL LOG ====="
+            cat aab.log 2>/dev/null || echo "(no log was produced)"
+          } > aab_error_log.txt
+          echo "::warning::The AAB build failed - download the AAB-ERROR-LOG artifact. The APK is not affected."
+
+      - name: Upload AAB error log
+        if: steps.aab.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AAB-ERROR-LOG
+          path: aab_error_log.txt
+
+      - name: Upload new upload key
+        if: ${{ always() && hashFiles('upload-key-new/upload.jks') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: UPLOAD-KEY-keep-this-safe
+          path: upload-key-new
+
+      - name: Upload AAB (Google Play)
+        if: steps.aab.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}-aab
+          path: ${{ env.APK_NAME }}.aab
