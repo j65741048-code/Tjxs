@@ -133,6 +133,21 @@ jobs:
 
           class Mat(val name: String, val strength: Float, val hull: Boolean, val color: Int, val buoy: Float, val sc: Int)
 
+          /** Electrical part: type 1 cable, 2 generator, 3 lamp, 4 engine, 5 switch, 6 other */
+          class El(val name: String, val type: Int, val key: Int, val hp: Float, val dx: Int, val dy: Int, val jet: Boolean)
+
+          /** Closest known material colour, so a ship never gets holes because one colour is missing from the table. */
+          fun nearestKey(k: Int, mats: Map<Int, Mat>): Int {
+              var best = -1; var bd = Int.MAX_VALUE
+              val r = (k shr 16) and 255; val g = (k shr 8) and 255; val b = k and 255
+              for (m in mats.keys) {
+                  val dr = r - ((m shr 16) and 255); val dg = g - ((m shr 8) and 255); val db = b - (m and 255)
+                  val d = dr * dr + dg * dg + db * db
+                  if (d < bd) { bd = d; best = m }
+              }
+              return best
+          }
+
           class IntBuf {
               var a = IntArray(4096)
               var n = 0
@@ -192,6 +207,64 @@ jobs:
               @Volatile var loading = false
               @Volatile var shipH = 0f
 
+              // ---- power system (generators, cables, engines)
+              @Volatile var ctrlX = 0f
+              @Volatile var ctrlY = 0f
+              @Volatile var engines = 0
+              @Volatile var powered = false
+              var eN = 0
+              var eP = IntArray(0); var eT = IntArray(0); var eH = FloatArray(0)
+              var eDx = IntArray(0); var eDy = IntArray(0); var eJ = BooleanArray(0)
+              var eA = IntArray(0); var eB = IntArray(0)
+              var eLive = BooleanArray(0)
+              private var uf = IntArray(0)
+              private var genArr = BooleanArray(0)
+              private var thrustK = 1f
+              private fun ufFind(a: Int): Int { var x = a; while (uf[x] != x) { uf[x] = uf[uf[x]]; x = uf[x] }; return x }
+
+              private fun updatePower() {
+                  if (uf.size != eN) { uf = IntArray(eN); genArr = BooleanArray(eN) }
+                  for (i in 0 until eN) { uf[i] = i; genArr[i] = false }
+                  for (k in eA.indices) {
+                      val a = eA[k]; val b = eB[k]
+                      if (!alive[eP[a]] || !alive[eP[b]]) continue
+                      val ra = ufFind(a); val rb = ufFind(b)
+                      if (ra != rb) uf[ra] = rb
+                  }
+                  for (i in 0 until eN) if (eT[i] == 2 && alive[eP[i]]) genArr[ufFind(i)] = true
+                  var any = false
+                  for (i in 0 until eN) {
+                      eLive[i] = alive[eP[i]] && genArr[ufFind(i)]
+                      if (eLive[i] && eT[i] == 4) any = true
+                  }
+                  powered = any
+              }
+
+              private fun thrust() {
+                  if (eN == 0 || !powered) return
+                  if (ctrlX == 0f && ctrlY == 0f) return
+                  var ax = 0f; var ay = 0f
+                  for (i in 0 until eN) {
+                      if (eT[i] != 4 || !eLive[i]) continue
+                      val p = eP[i]
+                      if (!alive[p]) continue
+                      var tx = 0f; var ty = 0f
+                      if (eJ[i]) {
+                          val c = if (eDx[i] != 0) ctrlX * eDx[i] else ctrlY * eDy[i]
+                          if (c <= 0f) continue
+                          tx = eDx[i] * c; ty = eDy[i] * c
+                      } else {
+                          if (surf(px[p]) - py[p] < 0f) continue   // propellers only push while underwater
+                          if (eDx[i] != 0) tx = ctrlX else ty = ctrlY
+                      }
+                      val a = min(0.012f, eH[i] * 5e-6f) * thrustK
+                      ax += tx * a; ay += ty * a
+                  }
+                  if (ax == 0f && ay == 0f) return
+                  ax = ax.coerceIn(-0.02f, 0.02f); ay = ay.coerceIn(-0.02f, 0.02f)
+                  for (i in 0 until n) if (alive[i]) { px[i] += ax; py[i] += ay }
+              }
+
               val rlock = Any()
               val queue = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
               @Volatile var iterLimit = 20
@@ -220,7 +293,7 @@ jobs:
               @Volatile var gx = 0f
               @Volatile var gy = 0f
               val g = 9.8f
-              val floorY = -520f
+              @Volatile var floorY = -1.0e7f   // the sea floor is infinitely deep
 
               // leaks for the spray effect (world coordinates), filled by the physics thread
               @Volatile var leakN = 0
@@ -245,13 +318,24 @@ jobs:
               }
 
               /** Builds a new ship from a structure bitmap. Heavy work happens on local data, then it is swapped in. */
-              fun load(st: Bitmap, tex: Bitmap?, mats: Map<Int, Mat>) {
+              fun load(st: Bitmap, tex: Bitmap?, mats: Map<Int, Mat>, elg: IntArray? = null, els: Map<Int, El>? = null) {
                   loading = true
                   try {
                       val sw = st.width; val sh = st.height
                       if (sw < 1 || sh < 1 || sw.toLong() * sh > 4000000L) throw IllegalArgumentException("Ship image is too large: " + sw + "x" + sh)
                       var pix = IntArray(sw * sh)
                       st.getPixels(pix, 0, sw, 0, 0, sw, sh)
+                      // unknown colours become the closest known material instead of leaving holes in the hull
+                      val ncache = HashMap<Int, Int>()
+                      for (i in pix.indices) {
+                          val c0 = pix[i]
+                          if ((c0 ushr 24) < 128) { pix[i] = 0; continue }
+                          val k0 = c0 and 0xFFFFFF
+                          if (k0 == 0xFFFFFF) { pix[i] = 0; continue }
+                          if (mats.containsKey(k0)) continue
+                          val nk = ncache.getOrPut(k0) { nearestKey(k0, mats) }
+                          pix[i] = if (nk < 0) 0 else ((0xFF shl 24) or nk)
+                      }
                       var vc = 0
                       for (c in pix) if ((c ushr 24) >= 128 && mats.containsKey(c and 0xFFFFFF)) vc++
                       if (vc == 0) throw IllegalArgumentException("No ship material pixels were found in this image")
@@ -421,7 +505,7 @@ jobs:
                       // ---- joint bracing: thin masts, sails and rails get bending stiffness so they stop folding over
                       val nx = intArrayOf(1, 1, 0, -1, -1, -1, 0, 1)
                       val ny = intArrayOf(0, 1, 1, 1, 0, -1, -1, -1)
-                      val dist = IntArray(lw * lh)
+                      val dist = IntArray(lw * lh); val seen = IntArray(lw * lh); var tick = 0
                       val bq = IntArray(lw * lh)
                       val nb = IntArray(8); val grp = IntArray(8); val gid = IntArray(8); val gmap = IntArray(8)
                       val CAP = 14
@@ -449,12 +533,12 @@ jobs:
                           val gUse = min(ng, 4)
                           for (g2 in 0 until gUse) {
                               cc[g2] = 0
-                              java.util.Arrays.fill(dist, -1)
-                              dist[y * lw + x] = 0
+                              tick++
+                              dist[y * lw + x] = 0; seen[y * lw + x] = tick
                               var qh = 0; var qt = 0
                               for (i in 0 until nbc) if (gid[i] == g2) {
                                   val xx = x + nx[nb[i]]; val yy = y + ny[nb[i]]
-                                  dist[yy * lw + xx] = 1; bq[qt++] = yy * lw + xx
+                                  dist[yy * lw + xx] = 1; seen[yy * lw + xx] = tick; bq[qt++] = yy * lw + xx
                               }
                               while (qh < qt) {
                                   val cur = bq[qh++]
@@ -465,8 +549,8 @@ jobs:
                                       val xx = cx + nx[d]; val yy = cy + ny[d]
                                       if (xx < 0 || yy < 0 || xx >= lw || yy >= lh) continue
                                       val id = yy * lw + xx
-                                      if (grd[id] < 0 || dist[id] >= 0) continue
-                                      dist[id] = dist[cur] + 1; bq[qt++] = id
+                                      if (grd[id] < 0 || seen[id] == tick) continue
+                                      dist[id] = dist[cur] + 1; seen[id] = tick; bq[qt++] = id
                                   }
                               }
                           }
@@ -484,6 +568,42 @@ jobs:
                       val nrest = R.a.copyOf(total); val nlim = L.a.copyOf(total)
                       val nsAlive = BooleanArray(total) { true }
                       val ngeo = Geo(lw, lh, cl, nn, grd, ngx, ngy, ncol)
+                      // ---- power system: electrical cells -> particles, neighbour links
+                      var nE = 0
+                      val tP = IntBuf(); val tT = IntBuf(); val tX = IntBuf(); val tY = IntBuf(); val tJ = IntBuf(); val tH = FloatBuf()
+                      val pa = IntBuf(); val pb = IntBuf()
+                      var engCnt = 0
+                      if (elg != null && els != null && elg.size == sw * sh) {
+                          val eIdx = IntArray(sw * sh) { -1 }
+                          for (y in 0 until sh) for (x in 0 until sw) {
+                              val ec = elg[y * sw + x]
+                              if ((ec ushr 24) < 128) continue
+                              val part = els[ec and 0xFFFFFF] ?: continue
+                              var gp = -1
+                              val ecx = x / sc; val ecy = y / sc
+                              for (dyy in 0..2) for (dxx in 0..2) {
+                                  if (gp >= 0) continue
+                                  val qx2 = ecx + (if (dxx == 2) -1 else dxx); val qy2 = ecy + (if (dyy == 2) -1 else dyy)
+                                  if (qx2 < 0 || qy2 < 0 || qx2 >= lw || qy2 >= lh) continue
+                                  gp = grd[qy2 * lw + qx2]
+                              }
+                              if (gp < 0) continue
+                              eIdx[y * sw + x] = tP.n
+                              tP.add(gp); tT.add(part.type); tX.add(part.dx); tY.add(part.dy); tJ.add(if (part.jet) 1 else 0); tH.add(part.hp)
+                              if (part.type == 4) engCnt++
+                          }
+                          nE = tP.n
+                          for (y in 0 until sh) for (x in 0 until sw) {
+                              val ea = eIdx[y * sw + x]
+                              if (ea < 0) continue
+                              for (k in 0..3) {
+                                  val xx = x + ddx[k]; val yy = y + ddy[k]
+                                  if (xx < 0 || xx >= sw || yy >= sh) continue
+                                  val eb = eIdx[yy * sw + xx]
+                                  if (eb >= 0) { pa.add(ea); pb.add(eb) }
+                              }
+                          }
+                      }
 
                       synchronized(lock) {
                           n = nn; ns = total; nsShort = shortCount
@@ -495,6 +615,11 @@ jobs:
                           sa = nsa; sb = nsb; sk = nsk; sj = nsj
                           rest = nrest; lim = nlim; sAlive = nsAlive
                           geo = ngeo
+                          eN = nE; eP = tP.a.copyOf(nE); eT = tT.a.copyOf(nE); eDx = tX.a.copyOf(nE); eDy = tY.a.copyOf(nE)
+                          eJ = BooleanArray(nE) { tJ.a[it] == 1 }; eH = tH.a.copyOf(nE)
+                          eA = pa.a.copyOf(pa.n); eB = pb.a.copyOf(pb.n); eLive = BooleanArray(nE)
+                          uf = IntArray(nE); genArr = BooleanArray(nE); powered = false; engines = engCnt
+                          thrustK = sqrt(400f / max(400, nn).toFloat()); ctrlX = 0f; ctrlY = 0f
                           cell = cl; ww = lw * cl; wh = lh * cl
                           shipH = tot
                           time = 0f; gIdx = -1
@@ -519,6 +644,7 @@ jobs:
                       val iters = min(iterLimit, (1400000 / (max(ns, 1) * sub)).coerceIn(6, 20))
                       for (s in 0 until sub) {
                           integrate(hh)
+                          if (eN > 0) thrust()
                           for (iter in 0 until iters) {
                               val gi = gIdx
                               if (gi >= 0 && gi < n && alive[gi]) {
@@ -530,6 +656,7 @@ jobs:
                           val gi2 = gIdx
                           if (gi2 >= 0 && gi2 < n && alive[gi2]) { qx[gi2] = px[gi2]; qy[gi2] = py[gi2] }
                       }
+                      if (eN > 0 && frame % 8 == 0) updatePower()
                       checkBreaks()
                       flood(dt)
                       frame++
@@ -815,6 +942,145 @@ jobs:
           }
           EOF
 
+          cat > "$P/java/com/floatingsandbox/mobile/Shp2.kt" <<'EOF'
+          package com.floatingsandbox.mobile
+
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+
+          class Loaded(val st: Bitmap, val tex: Bitmap?, val el: IntArray?)
+
+          /** Reader for Floating Sandbox .shp2 files (structural, electrical and texture layers). */
+          object Shp2 {
+              private fun tag(a: String): Int = (a[0].code shl 24) or (a[1].code shl 16) or (a[2].code shl 8) or a[3].code
+              private const val TAIL = -1
+
+              private class R(val b: ByteArray, var p: Int) {
+                  fun u8(): Int { if (p >= b.size) throw IllegalStateException("The ship file is truncated"); return b[p++].toInt() and 255 }
+                  fun u16(): Int { val a = u8(); return (a shl 8) or u8() }
+                  fun u32(): Int { val a = u16(); return (a shl 16) or u16() }
+                  fun v16(): Int { val a = u8(); return if (a <= 0x7f) a else (a and 0x7f) or (u8() shl 7) }
+                  fun key(): Int { val r = u8(); val g = u8(); val bl = u8(); return (r shl 16) or (g shl 8) or bl }
+              }
+
+              private fun readLayer(bytes: ByteArray, start: Int, size: Int, total: Int, v2: Boolean, inst: Map<Int, Boolean>?): IntArray {
+                  val out = IntArray(total) { -1 }
+                  val custom = ArrayList<Int>()
+                  var p = start
+                  val end = start + size
+                  while (p + 8 <= end) {
+                      val r = R(bytes, p)
+                      val t = r.u32(); val sz = r.u32()
+                      val b0 = p + 8
+                      if (t == TAIL) break
+                      if (sz < 0 || b0 + sz > bytes.size) throw IllegalStateException("The ship file is truncated")
+                      if (t == tag("CMM1")) {
+                          val rr = R(bytes, b0)
+                          val cnt = rr.u16()
+                          for (i in 0 until cnt) {
+                              custom.add(rr.key())
+                              while (true) {
+                                  val tt = rr.u32(); val ss = rr.u32()
+                                  if (tt == TAIL) break
+                                  rr.p += ss
+                              }
+                          }
+                      } else if (t == tag("BUF1") || t == tag("BUF2")) {
+                          val rr = R(bytes, b0)
+                          val be = b0 + sz
+                          var wo = 0
+                          while (rr.p < be) {
+                              val count = rr.v16()
+                              var key: Int
+                              if (v2) {
+                                  val ci = rr.u16()
+                                  key = if (ci != 65535) (if (ci < custom.size) custom[ci] else 0xFFFFFF) else rr.key()
+                              } else key = rr.key()
+                              if (key == 0xFFFFFF) key = -1
+                              if (inst != null && key >= 0) {
+                                  if (!inst.containsKey(key)) throw IllegalStateException("unknown electrical material")
+                                  if (inst[key] == true) rr.v16()
+                              }
+                              val e = minOf(total, wo + count)
+                              for (i in wo until e) out[i] = key
+                              wo += count
+                          }
+                      }
+                      p = b0 + sz
+                  }
+                  return out
+              }
+
+              fun read(bytes: ByteArray, inst: Map<Int, Boolean>): Loaded {
+                  if (bytes.size < 40 || String(bytes, 0, 8, Charsets.ISO_8859_1) != "FLOATING") throw IllegalArgumentException("This is not a Floating Sandbox ship file")
+                  var pos = 32
+                  var w = 0; var h = 0
+                  var strAt = -1; var strSz = 0; var strV2 = true
+                  var elAt = -1; var elSz = 0; var elV2 = true
+                  var txAt = -1; var txSz = 0
+                  while (pos + 8 <= bytes.size) {
+                      val r = R(bytes, pos)
+                      val t = r.u32(); val sz = r.u32()
+                      val body = pos + 8
+                      if (t == TAIL) break
+                      if (sz < 0 || body + sz > bytes.size) throw IllegalStateException("The ship file is truncated")
+                      when (t) {
+                          tag("ATT1") -> {
+                              var p = body
+                              while (p + 8 <= body + sz) {
+                                  val rr = R(bytes, p)
+                                  val tt = rr.u32(); val ss = rr.u32()
+                                  if (tt == TAIL) break
+                                  if (tt == tag("SSZ1")) { w = rr.u32(); h = rr.u32() }
+                                  p += 8 + ss
+                              }
+                          }
+                          tag("STR1") -> { strAt = body; strSz = sz; strV2 = false }
+                          tag("STR2") -> { strAt = body; strSz = sz; strV2 = true }
+                          tag("ELC1") -> { elAt = body; elSz = sz; elV2 = false }
+                          tag("ELC2") -> { elAt = body; elSz = sz; elV2 = true }
+                          tag("TXP1") -> { txAt = body; txSz = sz }
+                      }
+                      pos = body + sz
+                  }
+                  if (w < 1 || h < 1 || strAt < 0) throw IllegalArgumentException("The ship file has no structure layer")
+                  if (w.toLong() * h > 4000000L) throw IllegalArgumentException("Ship is too large: " + w + "x" + h)
+                  val total = w * h
+                  val sraw = readLayer(bytes, strAt, strSz, total, strV2, null)
+                  val spix = IntArray(total)
+                  for (y in 0 until h) for (x in 0 until w) {
+                      val k = sraw[(h - 1 - y) * w + x]
+                      spix[y * w + x] = if (k < 0) -1 else (0xFF shl 24) or k
+                  }
+                  val st = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  st.setPixels(spix, 0, w, 0, 0, w, h)
+                  var el: IntArray? = null
+                  if (elAt >= 0) {
+                      try {
+                          val eraw = readLayer(bytes, elAt, elSz, total, elV2, inst)
+                          val ep = IntArray(total)
+                          var any = false
+                          for (y in 0 until h) for (x in 0 until w) {
+                              val k = eraw[(h - 1 - y) * w + x]
+                              if (k >= 0) { ep[y * w + x] = (0xFF shl 24) or k; any = true }
+                          }
+                          if (any) el = ep
+                      } catch (_: Throwable) { el = null }
+                  }
+                  var tex: Bitmap? = null
+                  if (txAt >= 0) {
+                      try {
+                          val o = BitmapFactory.Options()
+                          o.inScaled = false
+                          tex = BitmapFactory.decodeByteArray(bytes, txAt, txSz, o)
+                      } catch (_: Throwable) { tex = null }
+                  }
+                  return Loaded(st, tex, el)
+              }
+          }
+
+          EOF
+
           cat > "$P/java/com/floatingsandbox/mobile/ShipStore.kt" <<'EOF'
           package com.floatingsandbox.mobile
 
@@ -833,10 +1099,10 @@ jobs:
               val files = ArrayList<VFile>()
               val byName = HashMap<String, VFile>()
               fun add(f: VFile) { files.add(f); byName[f.name.lowercase()] = f }
-              fun find(n: String): VFile? = byName[n.replace('\\', '/').substringAfterLast('/').lowercase()]
+              fun find(n: String): VFile? { val k = n.replace('\\', '/').substringAfterLast('/').lowercase(); return byName[k] ?: byName[k + ".dat"] }
           }
 
-          class ShipEntry(val name: String, val saved: Boolean, val st: VFile, val tex: VFile?)
+          class ShipEntry(val name: String, val saved: Boolean, val st: VFile, val tex: VFile?, val el: VFile? = null, val shp2: VFile? = null)
 
           class Track(val label: String, val ext: String, val file: File?, val vf: VFile?, val size: Long)
 
@@ -940,17 +1206,44 @@ jobs:
                           val st = c.find(si) ?: continue
                           val ti = o.optString("texture_image", "")
                           val tx = if (ti.isEmpty()) null else c.find(ti)
-                          used.add(st.name.lowercase()); if (tx != null) used.add(tx.name.lowercase())
-                          ships.add(ShipEntry(uniqueName(o.optString("ship_name", f.name.removeSuffix(".shp"))), saved, st, tx))
+                          val ei = o.optString("electrical_image", "")
+                          val ef = if (ei.isEmpty()) null else c.find(ei)
+                          used.add(st.name.lowercase()); if (tx != null) used.add(tx.name.lowercase()); if (ef != null) used.add(ef.name.lowercase())
+                          ships.add(ShipEntry(uniqueName(o.optString("ship_name", f.name.removeSuffix(".shp"))), saved, st, tx, ef, null))
                       } catch (_: Throwable) {}
+                  }
+                  for (f in c.files) {
+                      if (ext(f.name) != "shp2") continue
+                      ships.add(ShipEntry(uniqueName(f.name.substringBeforeLast('.')), saved, f, null, null, f))
                   }
                   for (f in c.files) {
                       val e = ext(f.name)
                       if (!imgExt.contains(e)) continue
                       val low = f.name.lowercase()
-                      if (used.contains(low) || low.contains("structure") || low.contains("texture")) continue
+                      if (used.contains(low) || low.contains("structure") || low.contains("texture") || low.contains("electrical") || low.contains("ropes")) continue
                       ships.add(ShipEntry(uniqueName(f.name.substringBeforeLast('.')), saved, f, null))
                   }
+              }
+
+              /** Reads everything a ship needs: .shp2 files, or structure / texture / electrical images. */
+              fun loadFull(e: ShipEntry): Loaded? {
+                  val s2 = e.shp2
+                  if (s2 != null) {
+                      val bytes = s2.open()?.use { it.readBytes() } ?: return null
+                      return Shp2.read(bytes, act.instMap)
+                  }
+                  val st = bitmap(e.st, true) ?: return null
+                  val tex = try { e.tex?.let { bitmap(it, false) } } catch (_: Throwable) { null }
+                  var el: IntArray? = null
+                  val ef = e.el
+                  if (ef != null) {
+                      val eb = bitmap(ef, true)
+                      if (eb != null && eb.width == st.width && eb.height == st.height) {
+                          el = IntArray(eb.width * eb.height)
+                          eb.getPixels(el, 0, eb.width, 0, 0, eb.width, eb.height)
+                      }
+                  }
+                  return Loaded(st, tex, el)
               }
 
               fun bitmap(f: VFile, raw: Boolean): Bitmap? {
@@ -969,7 +1262,7 @@ jobs:
               }
 
               /** Writes Floating Sandbox compatible files: Name.shp (json) + Name_structure.png + Name_texture.png into the OBB folder. */
-              fun saveShip(name: String, w: Int, h: Int, structure: IntArray, texture: IntArray): File {
+              fun saveShip(name: String, w: Int, h: Int, structure: IntArray, texture: IntArray, electrical: IntArray? = null): File {
                   val dir = File(obbDir, "Ships")
                   dir.mkdirs()
                   val base = safeName(name)
@@ -982,6 +1275,12 @@ jobs:
                   val o = JSONObject()
                   o.put("structure_image", base + "_structure.png")
                   o.put("texture_image", base + "_texture.png")
+                  if (electrical != null) {
+                      val eb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                      eb.setPixels(electrical, 0, w, 0, 0, w, h)
+                      FileOutputStream(File(dir, base + "_electrical.png")).use { eb.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                      o.put("electrical_image", base + "_electrical.png")
+                  }
                   o.put("ship_name", name.trim().ifEmpty { base })
                   val off = JSONObject(); off.put("x", 0.0); off.put("y", 0.0)
                   o.put("offset", off)
@@ -1008,6 +1307,9 @@ jobs:
               var shipName = ""
               private var lastSt: Bitmap? = null
               private var lastTex: Bitmap? = null
+              private var lastEl: IntArray? = null
+              private val hudR = RectF()
+              private var hudHeld = false
               private var tool = 0
               private var cx = 0f
               private var cy = 10f
@@ -1067,7 +1369,7 @@ jobs:
                       idxPat[q * 6] = b.toShort(); idxPat[q * 6 + 1] = (b + 1).toShort(); idxPat[q * 6 + 2] = (b + 2).toShort()
                       idxPat[q * 6 + 3] = (b + 1).toShort(); idxPat[q * 6 + 4] = (b + 3).toShort(); idxPat[q * 6 + 5] = (b + 2).toShort()
                   }
-                  deepP.shader = LinearGradient(0f, 0f, 0f, sim.floorY, 0x00001A44, 0xE0000A1C.toInt(), Shader.TileMode.CLAMP)
+                  deepP.shader = LinearGradient(0f, 0f, 0f, -520f, 0x00001A44, 0xE0000A1C.toInt(), Shader.TileMode.CLAMP)
                   dropP.color = 0xE6CFE9FF.toInt()
                   dropP.strokeCap = Paint.Cap.ROUND
                   dropP.strokeWidth = 1.3f
@@ -1100,18 +1402,24 @@ jobs:
                   for (f in (act.assets.list("Data/Textures") ?: emptyArray()).sorted()) {
                       if (f.startsWith("cloud_") && clouds.size < 4) bmp("Data/Textures/$f")?.let { clouds.add(it) }
                   }
-                  val wb = bmp("Data/Textures/water_1.jpg")
+                  val fsw = bmp("Data/Textures/ocean_fs.png")
+                  val wb = fsw ?: bmp("Data/Textures/water_1.jpg")
                   if (wb != null) {
                       val sh = BitmapShader(wb, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-                      val m = Matrix(); m.setScale(0.3f, -0.3f); sh.setLocalMatrix(m)
+                      val m = Matrix()
+                      if (fsw != null) m.setScale(64f / wb.width, -32f / wb.height) else m.setScale(0.3f, -0.3f)   // Floating Sandbox ocean tile: 64 x 32 m
+                      sh.setLocalMatrix(m)
                       seaP.shader = sh
                   } else seaP.color = 0xFF1E6FB4.toInt()
-                  seaP.alpha = 225
+                  seaP.alpha = if (fsw != null) 255 else 225
                   seaF.color = 0x401E78C8
-                  val sb = bmp("Data/Textures/sand_1.jpg")
+                  val fss = bmp("Data/Textures/sand_fs.jpg")
+                  val sb = fss ?: bmp("Data/Textures/sand_1.jpg")
                   if (sb != null) {
                       val sh = BitmapShader(sb, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
-                      val m = Matrix(); m.setScale(0.25f, -0.25f); sh.setLocalMatrix(m)
+                      val m = Matrix()
+                      if (fss != null) m.setScale(100f / sb.width, -100f / sb.height) else m.setScale(0.25f, -0.25f)   // Floating Sandbox floor tile: 100 x 100 m
+                      sh.setLocalMatrix(m)
                       sandP.shader = sh
                   } else sandP.color = 0xFFC8B070.toInt()
                   txtP.color = Color.WHITE
@@ -1126,36 +1434,32 @@ jobs:
                   act.stopFarewell(); wasSinking = false; follow = true
                   Thread {
                       try {
-                          val st = act.store.bitmap(e.st, true)
-                          if (st == null) {
-                              act.toast("Could not read the ship image of " + e.name)
-                          } else {
-                              val tex = try { e.tex?.let { act.store.bitmap(it, false) } } catch (_: Throwable) { null }
-                              doLoad(e.name, st, tex)
-                          }
-                      } catch (t: Throwable) {
+                          val ld = act.store.loadFull(e)
+                              if (ld == null) act.toast("Could not read the ship file of " + e.name)
+                              else doLoad(e.name, ld.st, ld.tex, ld.el)
+                          } catch (t: Throwable) {
                           act.toast("Could not load " + e.name + ": " + (t.message ?: t.javaClass.simpleName))
                       } finally { busy = false }
                   }.start()
               }
 
-              fun loadBitmaps(name: String, st: Bitmap, tex: Bitmap?) {
+              fun loadBitmaps(name: String, st: Bitmap, tex: Bitmap?, el: IntArray? = null) {
                   if (busy) { act.toast("Still loading..."); return }
                   busy = true
                   act.stopFarewell(); wasSinking = false; follow = true
                   Thread {
-                      try { doLoad(name, st, tex) }
+                      try { doLoad(name, st, tex, el) }
                       catch (t: Throwable) { act.toast("Could not load " + name + ": " + (t.message ?: t.javaClass.simpleName)) }
                       finally { busy = false }
                   }.start()
               }
 
-              private fun doLoad(name: String, st: Bitmap, tex: Bitmap?) {
+              private fun doLoad(name: String, st: Bitmap, tex: Bitmap?, el: IntArray? = null) {
                   val prefs = act.getSharedPreferences("fs", 0)
                   // if the app dies while this ship loads, the next start skips it
                   prefs.edit().putString("loading", name).commit()
-                  sim.load(st, tex, mats)
-                  lastSt = st; lastTex = tex
+                  sim.load(st, tex, mats, el, act.elecMap)
+                  lastSt = st; lastTex = tex; lastEl = el
                   shipName = name
                   prefs.edit().putString("loading", "").commit()
                   post { fitCamera() }
@@ -1163,7 +1467,7 @@ jobs:
 
               fun resetShip() {
                   val s = lastSt
-                  if (s != null) loadBitmaps(shipName, s, lastTex)
+                  if (s != null) loadBitmaps(shipName, s, lastTex, lastEl)
               }
 
               private fun fitCamera() {
@@ -1180,6 +1484,39 @@ jobs:
               }
 
               private fun barH() = 56f * dens
+
+              private fun hudRect(b: Int) {
+                  val s = 58f * dens; val g = 8f * dens
+                  val y0 = height - barH() - s - g
+                  when (b) {
+                      0 -> hudR.set(width - 2 * s - 2 * g, y0, width - s - 2 * g, y0 + s)
+                      1 -> hudR.set(width - s - g, y0, width - g, y0 + s)
+                      2 -> hudR.set(g, y0 - s - g, g + s, y0 - g)
+                      else -> hudR.set(g, y0, g + s, y0 + s)
+                  }
+              }
+
+              /** Engine control pad: hold the arrows to drive. Returns true when the touch belongs to the pad. */
+              private fun hudTouch(e: MotionEvent): Boolean {
+                  val a = e.actionMasked
+                  var vx = 0f; var vy = 0f; var hit = false
+                  if (a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL) {
+                      for (i in 0 until e.pointerCount) {
+                          if (a == MotionEvent.ACTION_POINTER_UP && i == e.actionIndex) continue
+                          val px = e.getX(i); val py = e.getY(i)
+                          for (bi in 0 until 4) {
+                              hudRect(bi)
+                              if (hudR.contains(px, py)) {
+                                  hit = true
+                                  when (bi) { 0 -> vx -= 1f; 1 -> vx += 1f; 2 -> vy += 1f; else -> vy -= 1f }
+                              }
+                          }
+                      }
+                  }
+                  if (hit) { sim.ctrlX = vx.coerceIn(-1f, 1f); sim.ctrlY = vy.coerceIn(-1f, 1f); hudHeld = true; return true }
+                  if (hudHeld) { sim.ctrlX = 0f; sim.ctrlY = 0f; hudHeld = false; return true }
+                  return false
+              }
 
               private fun updateDrops(dt: Float) {
                   // advance
@@ -1223,6 +1560,7 @@ jobs:
                   lastNs = nowNs
                   if (!paused) { try { updateDrops(dtf) } catch (_: Throwable) { dcount = 0 } }
                   if (follow && !paused) cy += (min(baseCy, sim.cenY + sim.wh * 0.1f) - cy) * 0.04f
+                  if (follow && !paused && sim.engines > 0) cx += (sim.cenX - cx) * 0.05f
                   val sk = sim.sinking
                   if (sk && !wasSinking) act.startFarewell(false)
                   wasSinking = sk
@@ -1239,16 +1577,17 @@ jobs:
                   c.translate(-cx, -cy)
                   val x0 = cx - w / 2f / scale - 20f
                   val x1 = cx + w / 2f / scale + 20f
+                  val botY = cy - h / 2f / scale - 60f
                   path.reset()
-                  path.moveTo(x0, sim.floorY)
+                  path.moveTo(x0, botY)
                   var x = x0
                   var guard = 0
                   while (x <= x1 && guard < 4000) { path.lineTo(x, sim.surf(x)); x += 6f; guard++ }
                   path.lineTo(x1, sim.surf(x1))
-                  path.lineTo(x1, sim.floorY)
+                  path.lineTo(x1, botY)
                   path.close()
                   c.drawPath(path, seaP)
-                  c.drawRect(x0, sim.floorY - 400f, x1, sim.floorY, sandP)
+                  if (sim.floorY > -1.0e6f) c.drawRect(x0, sim.floorY - 400f, x1, sim.floorY, sandP)
                   try { sim.prepare() } catch (e: Throwable) { sim.quads = 0; sim.wquads = 0; act.report(e) }
                   var qs = 0
                   val qt = sim.quads
@@ -1296,9 +1635,19 @@ jobs:
                       if (i == tool) { btnP.color = 0xFF2E7DD1.toInt(); c.drawRect(i * bw + 4f, h - bh + 4f, (i + 1) * bw - 4f, h - 4f, btnP) }
                       c.drawText(labels[i], i * bw + bw / 2f, h - bh / 2f + txtP.textSize / 3f, txtP)
                   }
+                  if (sim.engines > 0) {
+                      val arrows = arrayOf("<", ">", "^", "v")
+                      for (bi in 0 until 4) {
+                          hudRect(bi)
+                          val on = when (bi) { 0 -> sim.ctrlX < 0f; 1 -> sim.ctrlX > 0f; 2 -> sim.ctrlY > 0f; else -> sim.ctrlY < 0f }
+                          btnP.color = if (on) 0xCC2E7DD1.toInt() else 0x88000000.toInt()
+                          c.drawRoundRect(hudR, 14f * dens, 14f * dens, btnP)
+                          c.drawText(arrows[bi], hudR.centerX(), hudR.centerY() + txtP.textSize / 3f, txtP)
+                      }
+                  }
                   txtP.textAlign = Paint.Align.LEFT
                   val ff = (sim.floodFrac * 100f).toInt()
-                  c.drawText(shipName + "   flooded " + ff + "%", 12f * dens, 22f * dens, txtP)
+                  c.drawText(shipName + "   flooded " + ff + "%" + (if (sim.engines > 0) (if (sim.powered) "   POWER ON" else "   NO POWER (needs a generator + cable to the engine)") else ""), 12f * dens, 22f * dens, txtP)
                   txtP.textAlign = Paint.Align.CENTER
                   if (busy || sim.loading) c.drawText("Loading ship...", w / 2f, h / 2f, txtP)
                   postInvalidateOnAnimation()
@@ -1318,6 +1667,7 @@ jobs:
               }
 
               override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (sim.engines > 0 && hudTouch(e)) return true
                   scaleDet.onTouchEvent(e)
                   val pc = e.pointerCount
                   val act2 = e.actionMasked
@@ -1393,7 +1743,11 @@ jobs:
               private var cells = IntArray(gw * gh)
               private var pixels = IntArray(gw * gh)
               private var bmp: Bitmap = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
-              private val pal: List<Mat> = act.matList
+              private var pal: List<Mat> = act.matList
+              private var power = false
+              private var otherCells = IntArray(startW * startH)
+              private var otherPal: List<Mat> = act.elecMats
+              private var exportElec: IntArray? = null
               private var sel = 0
               private var tool = 0
               private var brush = 1
@@ -1411,7 +1765,7 @@ jobs:
               private val bmpP = Paint()
               private val dst = RectF()
               private val tools = arrayOf("Pen", "Line", "Box", "Fill", "Pick", "Erase", "Brush 1")
-              private val tools2 = arrayOf("Undo", "Redo", "Material", "Test", "Save", "Open", "Exit")
+              private val tools2 = arrayOf("Undo", "Redo", "Material", "Power", "Test", "Save", "Open", "Exit")
               private var strokeStartX = 0; private var strokeStartY = 0
               private var curX = 0; private var curY = 0
               private var drawing = false
@@ -1468,13 +1822,41 @@ jobs:
                   bmp.setPixels(pixels, 0, gw, 0, 0, gw, gh)
               }
 
+              private fun dimC(c: Int): Int {
+                  val r = ((c shr 16) and 255) / 3 + 10; val g = ((c shr 8) and 255) / 3 + 14; val b = (c and 255) / 3 + 18
+                  return (255 shl 24) or (r shl 16) or (g shl 8) or b
+              }
+
+              private fun mixC(a: Int, b: Int): Int {
+                  val r = (((a shr 16) and 255) + ((b shr 16) and 255)) / 2
+                  val g = (((a shr 8) and 255) + ((b shr 8) and 255)) / 2
+                  val bl = ((a and 255) + (b and 255)) / 2
+                  return (255 shl 24) or (r shl 16) or (g shl 8) or bl
+              }
+
               private fun cellColor(i: Int): Int {
                   val v = cells[i]
+                  val ov = if (i < otherCells.size) otherCells[i] else 0
                   if (v == 0) {
+                      if (power && ov != 0) return dimC(otherPal[ov - 1].color)
                       val x = i % gw; val y = i / gw
                       return if (((x / 8) + (y / 8)) % 2 == 0) 0xFF2A3A4C.toInt() else 0xFF243344.toInt()
                   }
-                  return 0xFF000000.toInt() or (pal[v - 1].color and 0xFFFFFF)
+                  val base = 0xFF000000.toInt() or (pal[v - 1].color and 0xFFFFFF)
+                  if (!power && ov != 0) return mixC(base, otherPal[ov - 1].color)   // electrical parts show through the hull
+                  return base
+              }
+
+              /** Switches between the hull layer and the power layer (generators, cables, engines, lamps). */
+              private fun togglePower() {
+                  val c = cells; cells = otherCells; otherCells = c
+                  val p = pal; pal = otherPal; otherPal = p
+                  power = !power
+                  sel = 0
+                  undo.clear(); redo.clear()
+                  palScroll = 0f
+                  rebuildBitmap()
+                  invalidate()
               }
 
               private fun setCell(x: Int, y: Int, v: Int) {
@@ -1616,14 +1998,15 @@ jobs:
                   }
                   // bottom bars
                   val rh = rowH()
-                  val bw = w / 7f
                   for (row in 0..1) {
+                  val cnt = if (row == 0) 7 else 8
+                  val bw = w / cnt
                       val y0 = h - botH() + row * rh
                       p.color = 0xEE000000.toInt()
                       c.drawRect(0f, y0, w, y0 + rh, p)
-                      for (i in 0 until 7) {
-                          val label = if (row == 0) (if (i == 6) "Brush " + brush else tools[i]) else tools2[i]
-                          val active = row == 0 && i == tool
+                      for (i in 0 until cnt) {
+                      val label = if (row == 0) (if (i == 6) "Brush " + brush else tools[i]) else tools2[i]
+                          val active = (row == 0 && i == tool) || (row == 1 && i == 3 && power)
                           if (active) { p.color = 0xFF2E7DD1.toInt(); c.drawRect(i * bw + 3f, y0 + 3f, (i + 1) * bw - 3f, y0 + rh - 3f, p) }
                           c.drawText(label, i * bw + bw / 2f, y0 + rh / 2f + tp.textSize / 3f, tp)
                       }
@@ -1721,8 +2104,8 @@ jobs:
               }
 
               private fun buttonTap(sx: Float, sy: Float) {
-                  val i = (sx / (width / 7f)).toInt().coerceIn(0, 6)
                   val row = if (sy < height - rowH()) 0 else 1
+                  val i = (sx / (width / (if (row == 0) 7f else 8f))).toInt().coerceIn(0, if (row == 0) 6 else 7)
                   if (row == 0) {
                       if (i == 6) {
                           brush = if (brush >= 4) 1 else brush + 1
@@ -1734,10 +2117,11 @@ jobs:
                           0 -> doUndo()
                           1 -> doRedo()
                           2 -> chooseMaterial()
-                          3 -> testShip()
-                          4 -> saveDialog()
-                          5 -> openDialog()
-                          6 -> exitDialog()
+                          3 -> togglePower()
+                          4 -> testShip()
+                          5 -> saveDialog()
+                          6 -> openDialog()
+                          7 -> exitDialog()
                       }
                   }
                   invalidate()
@@ -1773,17 +2157,25 @@ jobs:
 
               /** returns width, height, structure pixels, texture pixels (cropped to the ship) or null when empty */
               private fun exportPixels(): Triple<IntArray, IntArray, IntArray>? {
+                  if (power) togglePower()
                   val bd = bounds() ?: return null
                   val mx = max(0, bd[0] - 1); val my = max(0, bd[1] - 1)
                   val mx1 = min(gw - 1, bd[2] + 1); val my1 = min(gh - 1, bd[3] + 1)
                   val w = mx1 - mx + 1; val h = my1 - my + 1
                   val st = IntArray(w * h); val tx = IntArray(w * h)
+                  val elx = IntArray(w * h) { -1 }
+                  var anyEl = false
                   for (y in 0 until h) for (x in 0 until w) {
                       val gx = mx + x; val gy = my + y
                       val v = cells[gy * gw + gx]
                       if (v == 0) { st[y * w + x] = 0xFFFFFFFF.toInt(); tx[y * w + x] = 0 }
-                      else { st[y * w + x] = 0xFF000000.toInt() or (pal[v - 1].sc and 0xFFFFFF); tx[y * w + x] = texColor(gx, gy) }
+                      else {
+                          st[y * w + x] = 0xFF000000.toInt() or (pal[v - 1].sc and 0xFFFFFF); tx[y * w + x] = texColor(gx, gy)
+                          val ev = otherCells[gy * gw + gx]
+                          if (ev != 0) { elx[y * w + x] = 0xFF000000.toInt() or (otherPal[ev - 1].sc and 0xFFFFFF); anyEl = true }
+                      }
                   }
+                  exportElec = if (anyEl) elx else null
                   return Triple(intArrayOf(w, h), st, tx)
               }
 
@@ -1793,7 +2185,7 @@ jobs:
                   val w = ex.first[0]; val h = ex.first[1]
                   val sb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); sb.setPixels(ex.second, 0, w, 0, 0, w, h)
                   val tb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); tb.setPixels(ex.third, 0, w, 0, 0, w, h)
-                  act.testShip(shipTitle, sb, tb)
+                  act.testShip(shipTitle, sb, tb, exportElec)
               }
 
               private fun saveDialog() {
@@ -1806,7 +2198,7 @@ jobs:
                           val name = input.text.toString().trim().ifEmpty { "My Ship" }
                           try {
                               val w = ex.first[0]; val h = ex.first[1]
-                              val f = act.store.saveShip(name, w, h, ex.second, ex.third)
+                              val f = act.store.saveShip(name, w, h, ex.second, ex.third, exportElec)
                               shipTitle = name
                               modified = false
                               act.store.scan()
@@ -1818,8 +2210,10 @@ jobs:
               }
 
               private fun newBlank(w: Int, h: Int) {
+                  if (power) togglePower()
                   gw = w; gh = h
                   cells = IntArray(gw * gh)
+                  otherCells = IntArray(gw * gh)
                   undo.clear(); redo.clear()
                   modified = false
                   shipTitle = "My Ship"
@@ -1849,20 +2243,34 @@ jobs:
 
               private fun loadShipForEdit(e: ShipEntry) {
                   Thread {
-                      val b = act.store.bitmap(e.st, true)
+                      val ld = try { act.store.loadFull(e) } catch (_: Throwable) { null }
                       act.runOnUiThread {
-                          if (b == null) { act.toast("Could not read " + e.name); return@runOnUiThread }
+                          if (ld == null) { act.toast("Could not read " + e.name); return@runOnUiThread }
+                          val b = ld.st
                           val w = b.width + 20; val h = b.height + 20
                           if (w.toLong() * h > 1000000L) { act.toast("That ship is too big to edit"); return@runOnUiThread }
+                          if (power) togglePower()
                           val px = IntArray(b.width * b.height)
                           b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
                           gw = w; gh = h
                           cells = IntArray(gw * gh)
+                          otherCells = IntArray(gw * gh)
                           for (y in 0 until b.height) for (x in 0 until b.width) {
                               val c = px[y * b.width + x]
                               if ((c ushr 24) < 128) continue
-                              val idx = colorIndex[c and 0xFFFFFF] ?: continue
+                              val k = c and 0xFFFFFF
+                              if (k == 0xFFFFFF) continue
+                              val idx = colorIndex[k] ?: act.mats[nearestKey(k, act.mats)]?.let { act.palByName[it.name] } ?: continue
                               cells[(y + 10) * gw + x + 10] = idx + 1
+                          }
+                          val el = ld.el
+                          if (el != null && el.size == b.width * b.height) {
+                              for (y in 0 until b.height) for (x in 0 until b.width) {
+                                  val c = el[y * b.width + x]
+                                  if ((c ushr 24) < 128) continue
+                                  val ei = act.elecIdx[c and 0xFFFFFF] ?: continue
+                                  otherCells[(y + 10) * gw + x + 10] = ei + 1
+                              }
                           }
                           undo.clear(); redo.clear(); modified = false
                           shipTitle = e.name
@@ -1910,6 +2318,11 @@ jobs:
           class MainActivity : Activity() {
               val mats = HashMap<Int, Mat>()
               val matList = ArrayList<Mat>()
+              val elecMap = HashMap<Int, El>()
+              val elecMats = ArrayList<Mat>()
+              val elecIdx = HashMap<Int, Int>()
+              val instMap = HashMap<Int, Boolean>()
+              val palByName = HashMap<String, Int>()
               lateinit var store: ShipStore
               private var game: GameView? = null
               private var builder: BuilderView? = null
@@ -2008,18 +2421,35 @@ jobs:
               private fun loadMaterials() {
                   val arr = JSONArray(assets.open("Data/materials.json").bufferedReader().readText())
                   for (i in 0 until arr.length()) {
-                      val o = arr.getJSONObject(i)
-                      val sc = o.optString("structural_colour", "")
-                      if (sc.isEmpty()) continue
-                      val name = o.optString("name", "")
-                      val hull = o.optBoolean("is_hull", false)
-                      val rc = Color.parseColor(o.optString("render_colour", sc))
-                      val b = if (hull) 3f else if (name.contains("wood", true)) 1.6f else 0.85f
-                      val sci = Color.parseColor(sc) and 0xFFFFFF
-                      val m = Mat(name, o.optDouble("strength", 0.05).toFloat(), hull, rc and 0xFFFFFF, b, sci)
-                      mats[sci] = m
-                      matList.add(m)
+                      try {
+                          val o = arr.getJSONObject(i)
+                          val sc = o.optString("structural_colour", "")
+                          if (sc.isEmpty()) continue
+                          val name = o.optString("name", "")
+                          val hull = o.optBoolean("is_hull", false)
+                          val rc = Color.parseColor(o.optString("render_colour", sc))
+                          val b = if (o.has("buoy")) o.optDouble("buoy", 0.85).toFloat() else if (hull) 3f else if (name.contains("wood", true)) 1.6f else 0.85f
+                          val sci = Color.parseColor(sc) and 0xFFFFFF
+                          val m = Mat(name, o.optDouble("strength", 0.05).toFloat(), hull, rc and 0xFFFFFF, b, sci)
+                          mats[sci] = m
+                          if (o.optBoolean("palette", true)) { palByName[name] = matList.size; matList.add(m) }
+                      } catch (_: Throwable) {}
                   }
+                  try {
+                      val ea = JSONArray(assets.open("Data/electrical.json").bufferedReader().readText())
+                      for (i in 0 until ea.length()) {
+                          try {
+                              val o = ea.getJSONObject(i)
+                              val key = Color.parseColor(o.getString("key")) and 0xFFFFFF
+                              val name = o.optString("name", "")
+                              val rc = Color.parseColor(o.optString("rc", o.getString("key"))) and 0xFFFFFF
+                              elecMap[key] = El(name, o.optInt("type", 6), key, o.optDouble("hp", 0.0).toFloat(), o.optInt("dx", 1), o.optInt("dy", 0), o.optBoolean("jet", false))
+                              instMap[key] = o.optBoolean("inst", false)
+                              elecIdx[key] = elecMats.size
+                              elecMats.add(Mat(name, 0.1f, false, rc, 0.85f, key))
+                          } catch (_: Throwable) {}
+                      }
+                  } catch (_: Throwable) {}
               }
 
               private fun initSounds() {
@@ -2140,12 +2570,12 @@ jobs:
                   }
               }
 
-              fun testShip(name: String, st: Bitmap, tex: Bitmap) {
+              fun testShip(name: String, st: Bitmap, tex: Bitmap, el: IntArray? = null) {
                   runOnUiThread {
                       val g = game ?: return@runOnUiThread
                       setContentView(g)
                       g.paused = false
-                      g.loadBitmaps(name, st, tex)
+                      g.loadBitmaps(name, st, tex, el)
                   }
               }
 
@@ -2164,8 +2594,9 @@ jobs:
                           "Import ships / music / OBB",
                           "Export a ship (zip)",
                           "Play farewell music now (test)",
-                          "Where are my files?"
-                      )
+                          "Where are my files?",
+                          "Sea floor: infinite / solid (toggle)"
+                          )
                       AlertDialog.Builder(this).setTitle("Menu").setItems(items) { _, which ->
                           when (which) {
                               0 -> game?.resetShip()
@@ -2173,6 +2604,9 @@ jobs:
                               2 -> chooseExport()
                               3 -> { stopFarewell(); startFarewell(true) }
                               4 -> showInfo()
+                              5 -> game?.sim?.let { s ->
+                                  if (s.floorY < -1.0e6f) { s.floorY = -520f; toast("Sea floor is solid") } else { s.floorY = -1.0e7f; toast("Sea floor is infinitely deep") }
+                              }
                           }
                       }.show()
                   }
@@ -2242,7 +2676,7 @@ jobs:
                               try {
                                   val name = displayName(u).replace(Regex("[\\\\/:*?\"<>|]"), "_")
                                   val e = name.substringAfterLast('.', "").lowercase()
-                                  val sub = if (e == "obb" || e == "zip") "" else if (e == "shp" || e == "png" || e == "bmp") "Ships" else "Farewell"
+                                  val sub = if (e == "obb" || e == "zip") "" else if (e == "shp" || e == "shp2" || e == "png" || e == "bmp") "Ships" else "Farewell"
                                   val dir = if (sub.isEmpty()) store.obbDir else File(store.obbDir, sub)
                                   dir.mkdirs()
                                   contentResolver.openInputStream(u)?.use { i -> FileOutputStream(File(dir, name)).use { o -> i.copyTo(o) } }
@@ -2254,6 +2688,7 @@ jobs:
                       }.start()
                   } else if (req == REQ_EXPORT) {
                       val e = pendingExport ?: return
+                      if (e.shp2 != null) { toast("This is a .shp2 ship - copy the .shp2 file itself to share it"); return }
                       val u = data.data ?: return
                       Thread {
                           try {
@@ -4095,7 +4530,118 @@ jobs:
                      "ship_name": "Christmas Titanic", "offset": {"x": 0.0, "y": -8.0}}, open(os.path.join(A, 'Christmas Titanic.shp'), 'w'))
           print('christmas titanic generated')
           EOF
+          cat > gen_materials.py <<'EOF'
+          import json, os, sys, glob, re
+          from PIL import Image
+          A = sys.argv[1]
+          mpath = A + '/Data/materials.json'
+          old = json.load(open(mpath))
+          mats = {}
+          for o in old:
+              o['palette'] = True
+              mats[o['structural_colour'].upper()] = o
+
+          def find(pattern):
+              for p in glob.glob('**/' + pattern, recursive=True):
+                  if p.startswith('android'): continue
+                  return p
+              return None
+
+          def keys_of(x):
+              k = x.get('color_key')
+              return k if isinstance(k, list) else [k]
+
+          SKIP = ('Water', 'Air', 'Hydrogen', 'Helium', 'Smoke', 'Silt', 'Ash', 'NPC', 'Rope', 'Chain', 'Rubber Band', 'Diesel', 'Gunpowder', 'Nitroglycerin', 'Sodium', 'Fire-Extinguishing', 'Piano', 'Tank', 'Crate', 'Can')
+          sp = find('Data/Misc/default_materials_structural.json')
+          added = 0
+          if sp:
+              for x in json.load(open(sp, encoding='utf-8'))['materials']:
+                  name = x['name']
+                  if any(name.startswith(s) for s in SKIP): continue
+                  hull = bool(x.get('is_hull', False))
+                  strength = max(0.02, min(4.0, float(x.get('strength', 0.1))))
+                  low = name.lower()
+                  if hull: buoy = 3.0
+                  elif 'wood' in low: buoy = 1.6
+                  elif 'styrofoam' in low: buoy = 2.5
+                  elif any(s in low for s in ('concrete', 'tungsten')): buoy = 0.5
+                  else: buoy = 0.85
+                  first = True
+                  for k in keys_of(x):
+                      if not k or not re.match(r'^#[0-9A-Fa-f]{6}$', k): continue
+                      ku = k.upper()
+                      if ku in mats:
+                          first = False
+                          continue
+                      mats[ku] = {'name': name, 'strength': strength, 'is_hull': hull, 'structural_colour': ku,
+                                  'render_colour': ku, 'buoy': buoy, 'palette': first}
+                      first = False
+                      added += 1
+          json.dump(list(mats.values()), open(mpath, 'w'))
+          print('materials:', len(mats), 'added', added, 'from', sp)
+
+          # ---------------- electrical materials (power system)
+          T = {'Cable': 1, 'Generator': 2, 'Lamp': 3, 'Engine': 4, 'InteractiveSwitch': 5, 'WaterSensingSwitch': 5, 'ThermalSwitch': 5, 'TimerSwitch': 5}
+          def edir(name):
+              n = name.lower()
+              if 'jet' in n:
+                  if ' up' in n: return 0, 1, True
+                  if ' down' in n: return 0, -1, True
+                  if ' left' in n: return -1, 0, True
+                  if ' right' in n: return 1, 0, True
+              if 'u/d' in n: return 0, 1, False
+              return 1, 0, False
+          els = []
+          ep = find('Data/Misc/default_materials_electrical.json')
+          if ep:
+              for x in json.load(open(ep, encoding='utf-8'))['materials']:
+                  t = T.get(x.get('electrical_type'), 6)
+                  name = x['name']
+                  hp = 0.0
+                  m = re.match(r'^(\d+)HP', name)
+                  if m: hp = float(m.group(1))
+                  elif 'engine_power' in x: hp = float(x['engine_power'])
+                  dx, dy, jet = edir(name)
+                  rc = x.get('render_color') or x.get('render_colour') or keys_of(x)[0]
+                  for k in keys_of(x)[:1]:
+                      if not k or not re.match(r'^#[0-9A-Fa-f]{6}$', k): continue
+                      if not (isinstance(rc, str) and re.match(r'^#[0-9A-Fa-f]{6}$', rc)): rc = k
+                      els.append({'name': name, 'type': t, 'key': k.upper(), 'rc': rc, 'hp': hp, 'dx': dx, 'dy': dy, 'jet': jet,
+                                  'inst': bool(x.get('is_instanced', False))})
+          else:
+              def E(n, t, k, hp=0.0, inst=False):
+                  dx, dy, jet = edir(n)
+                  els.append({'name': n, 'type': t, 'key': k, 'rc': k, 'hp': hp, 'dx': dx, 'dy': dy, 'jet': jet, 'inst': inst})
+              E('Generator', 2, '#FC1800', 0, True); E('Non-Instanced Generator', 2, '#FC0808')
+              E('Electrical Cable', 1, '#700000'); E('Electrical Cable Hull', 1, '#4C0000')
+              E('High Lamp', 3, '#FFE011'); E('Medium Lamp', 3, '#D9E011'); E('Low Lamp', 3, '#DFE011'); E('Porthole', 3, '#EFE011')
+              for n, k, hp in (('50HP Outboard Engine R/L', '#30E000', 50), ('130HP Outboard Engine R/L', '#30E100', 130),
+                               ('230HP Outboard Engine R/L', '#30E500', 230), ('400HP Outboard Engine R/L', '#30E700', 400),
+                               ('600HP Outboard Engine R/L', '#30E800', 600), ('1000HP Outboard Engine R/L', '#30E900', 1000),
+                               ('50HP Outboard Engine U/D', '#31EA00', 50), ('1000HP Jet Engine Up', '#26E2E2', 1000),
+                               ('1000HP Jet Engine Down', '#27E2E2', 1000), ('1000HP Jet Engine Left', '#28E2E2', 1000),
+                               ('1000HP Jet Engine Right', '#29E2E2', 1000)):
+                  E(n, 4, k, hp, True)
+          json.dump(els, open(A + '/Data/electrical.json', 'w'))
+          print('electrical materials:', len(els), 'from', ep)
+
+          # ---------------- default Floating Sandbox ocean + sea floor textures
+          op = find('Data/Textures/World/ocean_0.png')
+          lp = find('Data/Textures/World/land_0.png')
+          if op:
+              im = Image.open(op).convert('RGBA')
+              if im.getextrema()[3][0] < 250:
+                  bg = Image.new('RGBA', im.size, (22, 92, 158, 255))
+                  im = Image.alpha_composite(bg, im)
+              im.convert('RGB').save(A + '/Data/Textures/ocean_fs.png')
+              print('ocean texture', op)
+          if lp:
+              Image.open(lp).convert('RGB').save(A + '/Data/Textures/sand_fs.jpg', quality=88)
+              print('sea floor texture', lp)
+
+          EOF
           python3 gen_assets.py "$P/assets"
+          python3 gen_materials.py "$P/assets"
           python3 gen_ships.py "$P/assets/Ships"
           python3 gen_xmas.py "$P/assets/Ships"
           # farewell music: ANY audio file in the repo is picked up - any folder, any file name, any format.
