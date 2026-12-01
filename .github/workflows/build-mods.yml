@@ -201,6 +201,7 @@ jobs:
               var w = 0; var h = 0
               var px = FloatArray(0); var py = FloatArray(0); var qx = FloatArray(0); var qy = FloatArray(0)
               var alive = BooleanArray(0); var water = FloatArray(0); var broken = IntArray(0); var buoy = FloatArray(0)
+              var hullC = BooleanArray(0)
               var hasR = BooleanArray(0); var hasD = BooleanArray(0)
               var grid = IntArray(0); var gxI = IntArray(0); var gyI = IntArray(0)
               var sa = IntArray(0); var sb = IntArray(0); var sk = IntArray(0); var sj = IntArray(0)
