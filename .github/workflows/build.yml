@@ -2046,7 +2046,7 @@ jobs:
                   dir.mkdirs()
                   val f = File(dir, "t" + Math.abs(t.label.hashCode()) + "." + t.ext)
                   if (!f.exists() || f.length() == 0L || (t.size > 1L && f.length() != t.size)) {
-                      val ins = t.vf?.open() ?: throw java.io.IOException("cannot open " + t.label)
+                      val ins = t.vf?.open?.invoke() ?: throw java.io.IOException("cannot open " + t.label)
                       ins.use { i -> FileOutputStream(f).use { o -> i.copyTo(o) } }
                   }
                   return f
