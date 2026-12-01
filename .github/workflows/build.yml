@@ -49,7 +49,7 @@ jobs:
                   minSdk 26
                   targetSdk 34
                   versionCode 1
-                  versionName '1.3.0-android'
+                  versionName '1.3.1-android'
               }
 
               buildTypes {
@@ -103,7 +103,11 @@ jobs:
           cat > "$P/AndroidManifest.xml" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+          <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+          <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+          <application
+              android:requestLegacyExternalStorage="true"
                   android:label="@string/app_name"
                   android:icon="@mipmap/ic_launcher"
                   android:allowBackup="false"
@@ -186,6 +190,7 @@ jobs:
               var geo: Geo? = null
               var px = FloatArray(0); var py = FloatArray(0)
               var alive = BooleanArray(0); var hasR = BooleanArray(0); var hasD = BooleanArray(0)
+              var hullC = BooleanArray(0)
               var water = FloatArray(0)
           }
 
@@ -301,7 +306,9 @@ jobs:
               val leakY = FloatArray(80)
               val leakD = FloatArray(80)
 
-              fun surf(x: Float): Float = 0.6f * fsin(0.045f * x + time * 1.1f) + 0.3f * fsin(0.12f * x - time * 0.7f)
+              @Volatile var waveAmp = 1f
+          @Volatile var waveSpeed = 1f
+          fun surf(x: Float): Float = waveAmp * (0.6f * fsin(0.045f * x + time * 1.1f * waveSpeed) + 0.3f * fsin(0.12f * x - time * 0.7f * waveSpeed))
 
               private fun publish() {
                   val s = snaps[wI]
@@ -368,7 +375,7 @@ jobs:
                       val nn = cnt
                       val npx = FloatArray(nn); val npy = FloatArray(nn)
                       val nqx = FloatArray(nn); val nqy = FloatArray(nn)
-                      val nalive = BooleanArray(nn); val nwater = FloatArray(nn); val nbroken = IntArray(nn); val nbuoy = FloatArray(nn)
+                      val nalive = BooleanArray(nn); val nwater = FloatArray(nn); val nbroken = IntArray(nn); val nbuoy = FloatArray(nn); val nhull = BooleanArray(nn)
                       val nhasR = BooleanArray(nn); val nhasD = BooleanArray(nn); val ncol = IntArray(nn)
                       val ngx = IntArray(nn); val ngy = IntArray(nn)
                       val strength = FloatArray(nn)
@@ -382,7 +389,7 @@ jobs:
                           nqx[gi] = npx[gi]; nqy[gi] = npy[gi]
                           ngx[gi] = x; ngy[gi] = y
                           nalive[gi] = true; nhasR[gi] = true; nhasD[gi] = true
-                          nbuoy[gi] = m.buoy
+                          nbuoy[gi] = m.buoy; nhull[gi] = m.hull
                           strength[gi] = m.strength
                           if (npy[gi] < minY) minY = npy[gi]
                           var c = m.color or (0xFF shl 24)
@@ -609,7 +616,7 @@ jobs:
                           n = nn; ns = total; nsShort = shortCount
                           w = lw; h = lh
                           px = npx; py = npy; qx = nqx; qy = nqy
-                          alive = nalive; water = nwater; broken = nbroken; buoy = nbuoy
+                          alive = nalive; water = nwater; broken = nbroken; buoy = nbuoy; hullC = nhull
                           hasR = nhasR; hasD = nhasD
                           grid = grd; gxI = ngx; gyI = ngy
                           sa = nsa; sb = nsb; sk = nsk; sj = nsj
@@ -799,6 +806,7 @@ jobs:
                       val s = if ((frame and 1) == 0) q else nsShort - 1 - q
                       if (!sAlive[s]) continue
                       val a = sa[s]; val b = sb[s]
+                      if (hullC[a] || hullC[b]) continue
                       val wa = water[a]; val wb = water[b]
                       if (wa == wb) continue
                       if (wa < 0.01f && wb < 0.01f) continue
@@ -1093,6 +1101,14 @@ jobs:
           import java.io.InputStream
           import java.util.zip.ZipFile
 
+          fun storageGranted(a: android.app.Activity): Boolean {
+              return try {
+                  if (android.os.Build.VERSION.SDK_INT >= 30) android.os.Environment.isExternalStorageManager()
+                  else a.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
+              } catch (_: Throwable) { false }
+          }
+          @Volatile var storageRecreated = false
+          
           class VFile(val name: String, val size: Long, val open: () -> InputStream?)
 
           class Container(val label: String) {
@@ -1107,7 +1123,24 @@ jobs:
           class Track(val label: String, val ext: String, val file: File?, val vf: VFile?, val size: Long)
 
           class ShipStore(private val act: MainActivity) {
-              val obbDir: File = (act.obbDir ?: File(act.getExternalFilesDir(null), "obb")).also { try { it.mkdirs() } catch (_: Throwable) {} }
+              val usingLegacy: Boolean
+          val obbDir: File
+          init {
+              val legacy = (act.obbDir ?: File(act.getExternalFilesDir(null), "obb")).also { try { it.mkdirs() } catch (_: Throwable) {} }
+              var pub: File? = null
+              try {
+                  if (storageGranted(act)) {
+                      val d = File(android.os.Environment.getExternalStorageDirectory(), "WreckSandbox")
+                      d.mkdirs()
+                      if (d.isDirectory && d.canWrite()) pub = d
+                  }
+              } catch (_: Throwable) {}
+              val p = pub
+              if (p != null) {
+                  try { if (legacy.exists()) legacy.copyRecursively(p, false) { _, _ -> kotlin.io.OnErrorAction.SKIP } } catch (_: Throwable) {}
+                  obbDir = p; usingLegacy = false
+              } else { obbDir = legacy; usingLegacy = true }
+          }
               val ships = ArrayList<ShipEntry>()
               val tracks = ArrayList<Track>()
               var archives = 0
@@ -1333,13 +1366,14 @@ jobs:
               private val deepP = Paint()
               private val idxPat = ShortArray(8000 * 6)
               private var follow = true
+              private var userCam = false
               private var wasSinking = false
               private var baseCy = 10f
               private val clouds = ArrayList<Bitmap>()
               private val booms = ArrayList<FloatArray>()
               private var lastBreaks = 0
               private var lastSnd = 0L
-              private val labels = arrayOf("Grab", "Smash", "Bomb", "Ships", "Build", "Menu")
+              private val labels = arrayOf("Grab", "Smash", "Bomb", "Horn", "Ships", "Build", "Menu")
               private var uiTouch = false
               private var twoFinger = false
               private var skip = false
@@ -1358,7 +1392,7 @@ jobs:
 
               private val scaleDet = ScaleGestureDetector(act, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                   override fun onScale(det: ScaleGestureDetector): Boolean {
-                      scale = (scale * det.scaleFactor).coerceIn(0.8f, 25f)
+                      scale = (scale * det.scaleFactor).coerceIn(0.8f, 25f); follow = false; userCam = true
                       return true
                   }
               })
@@ -1462,7 +1496,7 @@ jobs:
                   lastSt = st; lastTex = tex; lastEl = el
                   shipName = name
                   prefs.edit().putString("loading", "").commit()
-                  post { fitCamera() }
+                  post { userCam = false; follow = true; fitCamera() }
               }
 
               fun resetShip() {
@@ -1480,7 +1514,7 @@ jobs:
               override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
                   super.onSizeChanged(w, h, ow, oh)
                   skyP.shader = LinearGradient(0f, 0f, 0f, h.toFloat(), 0xFF5AB4EC.toInt(), 0xFFD8F1FF.toInt(), Shader.TileMode.CLAMP)
-                  fitCamera()
+              if (!userCam) fitCamera()
               }
 
               private fun barH() = 56f * dens
@@ -1675,7 +1709,7 @@ jobs:
                       var fx = 0f; var fy = 0f
                       for (i in 0 until pc) { fx += e.getX(i); fy += e.getY(i) }
                       fx /= pc; fy /= pc
-                      if (twoFinger && !skip) { cx -= (fx - lfx) / scale; cy += (fy - lfy) / scale; follow = false }
+                      if (twoFinger && !skip) { cx -= (fx - lfx) / scale; cy += (fy - lfy) / scale; follow = false; userCam = true }
                       skip = act2 == MotionEvent.ACTION_POINTER_DOWN || act2 == MotionEvent.ACTION_POINTER_UP
                       lfx = fx; lfy = fy; twoFinger = true
                       sim.release()
@@ -1693,10 +1727,11 @@ jobs:
                           uiTouch = true
                           val i = (sx / (width / labels.size.toFloat())).toInt().coerceIn(0, labels.size - 1)
                           when (i) {
-                              0, 1, 2 -> tool = i
-                              3 -> showShips()
-                              4 -> act.openBuilder(null)
-                              5 -> act.showMenu()
+                              0, 1, 2 -> tool = if (tool == i) -1 else i
+                              3 -> act.playHorn()
+          4 -> showShips()
+          5 -> act.openBuilder(null)
+          6 -> act.showMenu()
                           }
                           return true
                       }
@@ -2353,11 +2388,14 @@ jobs:
                   window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                   try {
                       loadMaterials()
+                      askStorage()
                       store = ShipStore(this)
                       store.scan()
                       initSounds()
+                      scanHorns()
                       val g = GameView(this)
                       game = g
+                      applyWaveSettings(g)
                       setContentView(g)
                       startFirstShip(g)
                   } catch (e: Throwable) {
@@ -2490,7 +2528,7 @@ jobs:
                   if (list.isEmpty()) {
                       if (force || !noFwWarned) {
                           noFwWarned = true
-                          toast("No playable farewell music found. Put any audio files in a folder named 'farewell' in the repo, or import them from the Menu.")
+                          /* silent */
                       }
                       return
                   }
@@ -2526,7 +2564,7 @@ jobs:
                                   farewell = m
                                   lastFw = t.label
                                   started = true
-                                  toast("Farewell: " + t.label)
+                                  /* silent */
                                   break
                               } catch (e: Throwable) {
                                   try { m.release() } catch (_: Throwable) {}
@@ -2534,7 +2572,7 @@ jobs:
                               }
                           }
                       } finally { fwBusy = false }
-                      if (!started && gen == fwGen) toast("None of the " + list.size + " farewell file(s) could be played by this phone.")
+                      /* silent */
                   }
               }
 
@@ -2585,7 +2623,117 @@ jobs:
                   super.onBackPressed()
               }
 
-              // ------------------------------------------------------------------ menu, import, export
+              // ------------------------------------------------------------------ storage, horns, settings
+          class Horn(val name: String, val asset: String?, val file: File?)
+          val horns = ArrayList<Horn>()
+          var hornSel = 0
+          private var hornMp: MediaPlayer? = null
+          
+          private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+          private fun col(): android.widget.LinearLayout {
+              val l = android.widget.LinearLayout(this); l.orientation = android.widget.LinearLayout.VERTICAL
+              l.setPadding(dp(18), dp(10), dp(18), dp(6)); return l
+          }
+          private fun label(t: String): android.widget.TextView { val v = android.widget.TextView(this); v.text = t; v.setPadding(0, dp(10), 0, 0); return v }
+          private fun slider(box: android.widget.LinearLayout, max: Int, start: Int, fmt: (Int) -> String, onChange: (Int) -> Unit = {}): android.widget.SeekBar {
+              val tv = label(fmt(start))
+              val sb = android.widget.SeekBar(this); sb.max = max; sb.progress = start
+              sb.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                  override fun onProgressChanged(s: android.widget.SeekBar?, p: Int, u: Boolean) { tv.text = fmt(p); onChange(p) }
+                  override fun onStartTrackingTouch(s: android.widget.SeekBar?) {}
+                  override fun onStopTrackingTouch(s: android.widget.SeekBar?) {}
+              })
+              box.addView(tv); box.addView(sb); return sb
+          }
+          
+          private fun askStorage() {
+              try {
+                  if (storageGranted(this)) return
+                  val prefs = getSharedPreferences("fs", 0)
+                  if (prefs.getBoolean("askedStorage", false)) return
+                  prefs.edit().putBoolean("askedStorage", true).apply()
+                  if (android.os.Build.VERSION.SDK_INT >= 30) {
+                      toast("Please allow 'All files access' so your ships and mods stay on the phone after uninstalling")
+                      startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + packageName)))
+                  } else {
+                      requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE, android.Manifest.permission.READ_EXTERNAL_STORAGE), 77)
+                  }
+              } catch (_: Throwable) {}
+          }
+          
+          private fun scanHorns() {
+              horns.clear()
+              for (f in (assets.list("Data/Horns") ?: emptyArray()).sorted()) {
+                  horns.add(Horn(f.substringAfter('_').substringBeforeLast('.'), "Data/Horns/" + f, null))
+              }
+              //MODHORNS
+              hornSel = getSharedPreferences("fs", 0).getInt("horn", 0).coerceIn(0, maxOf(0, horns.size - 1))
+          }
+          
+          fun playHorn() {
+              if (horns.isEmpty()) { toast("No horn sounds were found"); return }
+              try { hornMp?.release() } catch (_: Throwable) {}
+              hornMp = null
+              val h = horns[hornSel.coerceIn(0, horns.size - 1)]
+              val m = MediaPlayer()
+              try {
+                  m.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
+                  val a = h.asset
+                  val hf = h.file
+                  if (a != null) {
+                      val afd = assets.openFd(a)
+                      m.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                      afd.close()
+                  } else if (hf != null) {
+                      FileInputStream(hf).use { fi -> m.setDataSource(fi.fd) }
+                  }
+                  m.prepare()
+                  m.setOnCompletionListener { mp -> try { mp.release() } catch (_: Throwable) {}; if (hornMp === mp) hornMp = null }
+                  m.start()
+                  hornMp = m
+              } catch (e: Throwable) {
+                  try { m.release() } catch (_: Throwable) {}
+                  toast("This horn could not be played")
+              }
+          }
+          
+          private fun chooseHorn() {
+              if (horns.isEmpty()) { toast("No horn sounds were found"); return }
+              val names = Array(horns.size) { i -> horns[i].name }
+              AlertDialog.Builder(this).setTitle("Ship horn").setSingleChoiceItems(names, hornSel) { _, which ->
+                  hornSel = which
+                  getSharedPreferences("fs", 0).edit().putInt("horn", which).apply()
+                  playHorn()
+              }.setPositiveButton("Done", null).show()
+          }
+          
+          private fun applyWaveSettings(g: GameView) {
+              val p = getSharedPreferences("fs", 0)
+              g.sim.waveAmp = p.getFloat("waveAmp", 1f)
+              g.sim.waveSpeed = p.getFloat("waveSpeed", 1f)
+          }
+          
+          fun showSettings() {
+              runOnUiThread {
+                  val s = game?.sim ?: return@runOnUiThread
+                  val prefs = getSharedPreferences("fs", 0)
+                  val box = col()
+                  slider(box, 100, (s.waveAmp / 5f * 100f).toInt(), { "Wave height: " + String.format("%.1f", it / 100f * 5f) + "x" }) {
+                      s.waveAmp = it / 100f * 5f; prefs.edit().putFloat("waveAmp", s.waveAmp).apply()
+                  }
+                  slider(box, 100, (s.waveSpeed / 4f * 100f).toInt(), { "Wave speed: " + String.format("%.1f", it / 100f * 4f) + "x" }) {
+                      s.waveSpeed = it / 100f * 4f; prefs.edit().putFloat("waveSpeed", s.waveSpeed).apply()
+                  }
+                  AlertDialog.Builder(this).setTitle("Settings - Ocean").setView(box)
+                      .setNeutralButton("Defaults") { _, _ ->
+                          s.waveAmp = 1f; s.waveSpeed = 1f
+                          prefs.edit().putFloat("waveAmp", 1f).putFloat("waveSpeed", 1f).apply()
+                      }
+                      .setPositiveButton("Close", null).show()
+              }
+          }
+          
+          // ------------------------------------------------------------------ menu, import, export
 
               fun showMenu() {
                   runOnUiThread {
@@ -2595,7 +2743,9 @@ jobs:
                           "Export a ship (zip)",
                           "Play farewell music now (test)",
                           "Where are my files?",
-                          "Sea floor: infinite / solid (toggle)"
+                          "Sea floor: infinite / solid (toggle)",
+                      "Settings (ocean waves)",
+                      "Choose ship horn"
                           )
                       AlertDialog.Builder(this).setTitle("Menu").setItems(items) { _, which ->
                           when (which) {
@@ -2604,7 +2754,9 @@ jobs:
                               2 -> chooseExport()
                               3 -> { stopFarewell(); startFarewell(true) }
                               4 -> showInfo()
-                              5 -> game?.sim?.let { s ->
+                              6 -> showSettings()
+                      7 -> chooseHorn()
+                      5 -> game?.sim?.let { s ->
                                   if (s.floorY < -1.0e6f) { s.floorY = -520f; toast("Sea floor is solid") } else { s.floorY = -1.0e7f; toast("Sea floor is infinitely deep") }
                               }
                           }
@@ -2724,6 +2876,7 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
+          try { if (::store.isInitialized && store.usingLegacy && storageGranted(this) && !storageRecreated) { storageRecreated = true; recreate(); return } } catch (_: Throwable) {}
                   if (builder?.parent == null) game?.paused = false
                   try {
                       if (music == null) {
@@ -2755,6 +2908,7 @@ jobs:
                   try { farewell?.release() } catch (_: Exception) {}
                   farewell = null
                   sp?.release(); sp = null
+                  try { hornMp?.release() } catch (_: Throwable) {}
                   exec.shutdownNow()
               }
           }
@@ -4625,6 +4779,33 @@ jobs:
           json.dump(els, open(A + '/Data/electrical.json', 'w'))
           print('electrical materials:', len(els), 'from', ep)
 
+          # ---------------- ship horns taken from the Floating Sandbox Data folder
+          import shutil, wave, struct, math
+          os.makedirs(A + '/Data/Horns', exist_ok=True)
+          hn = 0
+          for root, dirs, files in os.walk('.'):
+              if root.startswith('./android') or root.startswith('./.git'):
+                  dirs[:] = []
+                  continue
+              for fn in sorted(files):
+                  if 'horn' in (root + '/' + fn).lower() and fn.lower().rsplit('.', 1)[-1] in ('wav', 'ogg', 'oga', 'flac', 'mp3', 'm4a'):
+                      shutil.copy(os.path.join(root, fn), A + '/Data/Horns/%02d_%s' % (hn, re.sub(r'[^A-Za-z0-9._-]', '_', fn)))
+                      hn += 1
+          print('horns copied from repo:', hn)
+          if hn == 0:
+              R = 22050
+              for i, (f0, dur) in enumerate(((110, 2.2), (147, 1.8), (82, 2.8))):
+                  out = []
+                  for k in range(int(R * dur)):
+                      t = k / R
+                      env = min(1.0, t / 0.15) * min(1.0, (dur - t) / 0.5)
+                      v = sum(math.sin(2 * math.pi * f0 * h * t) / h for h in (1, 2, 3, 4, 5)) / 2.2
+                      out.append(0.8 * v * env)
+                  with wave.open(A + '/Data/Horns/%02d_horn_%d.wav' % (i, i + 1), 'wb') as w:
+                      w.setnchannels(1); w.setsampwidth(2); w.setframerate(R)
+                      w.writeframes(b''.join(struct.pack('<h', int(max(-1, min(1, v)) * 32000)) for v in out))
+              print('no horn files found in the repo: made 3 synthetic horns')
+          
           # ---------------- default Floating Sandbox ocean + sea floor textures
           op = find('Data/Textures/World/ocean_0.png')
           lp = find('Data/Textures/World/land_0.png')
@@ -4642,9 +4823,8 @@ jobs:
           EOF
           python3 gen_assets.py "$P/assets"
           python3 gen_materials.py "$P/assets"
-          python3 gen_ships.py "$P/assets/Ships"
-          python3 gen_xmas.py "$P/assets/Ships"
-          # farewell music: ANY audio file in the repo is picked up - any folder, any file name, any format.
+          # (generated ships removed: only real Floating Sandbox ships are packed)
+                    # farewell music: ANY audio file in the repo is picked up - any folder, any file name, any format.
           # Files inside a folder whose name contains "farewell" are taken whatever their extension is.
           mkdir -p "$P/assets/Data/Farewell"
           fwi=0
