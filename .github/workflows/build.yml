@@ -70,7 +70,7 @@ jobs:
 
               // keep game assets uncompressed so music/sounds can be streamed straight from the APK
               androidResources {
-                  noCompress 'flac', 'wav', 'mp3', 'ogg', 'm4a', 'aac', 'opus', 'mp4', '3gp', 'json', 'png', 'jpg', 'shp', 'dat'
+                  noCompress 'flac', 'wav', 'mp3', 'ogg', 'oga', 'm4a', 'aac', 'opus', 'mp4', '3gp', '3gpp', 'amr', 'awb', 'mid', 'midi', 'mka', 'webm', 'wma', 'ape', 'wv', 'aif', 'aiff', 'alac', 'caf', 'ac3', 'm4b', 'mp2', 'mpga', 'spx', 'xmf', 'json', 'png', 'jpg', 'shp', 'dat'
               }
 
               lint {
@@ -125,213 +125,37 @@ jobs:
           EOF
           printf '<resources>\n    <string name="app_name">%s</string>\n</resources>\n' "$APP_NAME" > "$P/res/values/strings.xml"
 
-          cat > "$P/java/com/floatingsandbox/mobile/MainActivity.kt" <<'EOF'
+          cat > "$P/java/com/floatingsandbox/mobile/Sim.kt" <<'EOF'
           package com.floatingsandbox.mobile
 
-          import android.app.Activity
-          import android.app.AlertDialog
-          import android.content.Intent
-          import android.graphics.*
-          import android.media.AudioAttributes
-          import android.media.MediaPlayer
-          import android.media.SoundPool
-          import android.os.Bundle
-          import android.view.MotionEvent
-          import android.view.ScaleGestureDetector
-          import android.view.View
-          import android.view.WindowManager
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.io.File
-          import java.io.PrintWriter
-          import java.io.StringWriter
+          import android.graphics.Bitmap
           import kotlin.math.*
 
-          class Mat(val name: String, val strength: Float, val hull: Boolean, val color: Int, val buoy: Float)
-          class ShipEntry(val name: String, val structure: String, val texture: String?, val ox: Float, val oy: Float)
+          class Mat(val name: String, val strength: Float, val hull: Boolean, val color: Int, val buoy: Float, val sc: Int)
 
-          class MainActivity : Activity() {
-              private var game: GameView? = null
-              private var music: MediaPlayer? = null
-              private var sp: SoundPool? = null
-              private val brk = ArrayList<Int>()
-              private val boom = ArrayList<Int>()
-              private var farewell: MediaPlayer? = null
-              private var errDlg: AlertDialog? = null
-              private var lastFw = -1
-
-              override fun onCreate(b: Bundle?) {
-                  super.onCreate(b)
-                  val crashFile = File(getExternalFilesDir(null), "error_log.txt")
-                  Thread.setDefaultUncaughtExceptionHandler { _, e ->
-                      try { crashFile.writeText(trace(e)) } catch (_: Throwable) {}
-                      android.os.Process.killProcess(android.os.Process.myPid())
-                  }
-                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                  try {
-                      initSounds()
-                      val g = GameView(this)
-                      game = g
-                      setContentView(g)
-                  } catch (e: Throwable) {
-                      showLog(trace(e))
-                      return
-                  }
-                  if (crashFile.exists()) {
-                      val t = crashFile.readText()
-                      crashFile.delete()
-                      showLog(t)
-                  }
-              }
-
-              private fun trace(e: Throwable): String {
-                  val sw = StringWriter()
-                  e.printStackTrace(PrintWriter(sw))
-                  return sw.toString()
-              }
-
-              fun report(e: Throwable) {
-                  runOnUiThread {
-                      try {
-                          if (errDlg?.isShowing == true) return@runOnUiThread
-                          try { File(getExternalFilesDir(null), "last_error.txt").writeText(trace(e)) } catch (_: Throwable) {}
-                          val t = trace(e)
-                          errDlg = AlertDialog.Builder(this).setTitle("Recovered from an error").setMessage(t.take(3000))
-                              .setPositiveButton("Share") { _, _ ->
-                                  val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t)
-                                  startActivity(Intent.createChooser(i, "Share error log"))
-                              }
-                              .setNegativeButton("Close", null).show()
-                      } catch (_: Throwable) {}
-                  }
-              }
-
-              fun toast(m: String) { runOnUiThread { try { android.widget.Toast.makeText(this, m, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {} } }
-
-              private fun showLog(t: String) {
-                  AlertDialog.Builder(this).setTitle("Error log").setMessage(t.take(4000))
-                      .setPositiveButton("Share") { _, _ ->
-                          val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t)
-                          startActivity(Intent.createChooser(i, "Share error log"))
-                      }
-                      .setNegativeButton("Close", null).show()
-              }
-
-              private fun initSounds() {
-                  val s = SoundPool.Builder().setMaxStreams(8).setAudioAttributes(
-                      AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
-                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
-                  ).build()
-                  sp = s
-                  for (f in assets.list("Data/Sounds") ?: emptyArray()) {
-                      try {
-                          val afd = assets.openFd("Data/Sounds/$f")
-                          val id = s.load(afd, 1)
-                          afd.close()
-                          if (f.startsWith("explosion")) boom.add(id) else brk.add(id)
-                      } catch (_: Exception) {}
-                  }
-              }
-
-              private val audioExt = arrayOf(".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus", ".mp4", ".3gp")
-              private var noFwWarned = false
-
-              fun startFarewell() {
-                  try {
-                      if (farewell != null) return
-                      val list = (assets.list("Data/Farewell") ?: emptyArray()).filter { n -> audioExt.any { n.lowercase().endsWith(it) } }
-                      if (list.isEmpty()) {
-                          if (!noFwWarned) { noFwWarned = true; toast("No farewell tracks in the app. Put your mp3s in a 'farewell' folder in the repo.") }
-                          return
-                      }
-                      var i = list.indices.random()
-                      if (list.size > 1 && i == lastFw) i = (i + 1) % list.size
-                      lastFw = i
-                      val name = list[i]
-                      val m = MediaPlayer()
-                      try {
-                          m.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                          try {
-                              val afd = assets.openFd("Data/Farewell/$name")
-                              m.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                              afd.close()
-                          } catch (_: Exception) {
-                              // compressed asset: copy to cache and play from a normal file
-                              val f = File(cacheDir, "fw_$name")
-                              if (!f.exists() || f.length() == 0L) assets.open("Data/Farewell/$name").use { ins -> f.outputStream().use { o -> ins.copyTo(o) } }
-                              m.setDataSource(f.absolutePath)
-                          }
-                          m.setVolume(1f, 1f)
-                          m.setOnCompletionListener { mp ->
-                              try { mp.release() } catch (_: Exception) {}
-                              if (farewell === mp) farewell = null
-                              try { music?.start() } catch (_: Exception) {}
-                          }
-                          m.setOnErrorListener { mp, _, _ ->
-                              try { mp.release() } catch (_: Exception) {}
-                              if (farewell === mp) farewell = null
-                              try { music?.start() } catch (_: Exception) {}
-                              true
-                          }
-                          m.prepare()
-                      } catch (e: Throwable) {
-                          try { m.release() } catch (_: Throwable) {}
-                          toast("Farewell track could not be played: $name")
-                          return
-                      }
-                      try { music?.pause() } catch (_: Exception) {}
-                      m.start()
-                      farewell = m
-                  } catch (e: Throwable) { toast("Farewell music error: " + e.message) }
-              }
-
-              fun stopFarewell() {
-                  val f = farewell ?: return
-                  farewell = null
-                  try { f.stop() } catch (_: Exception) {}
-                  try { f.release() } catch (_: Exception) {}
-                  try { music?.start() } catch (_: Exception) {}
-              }
-
-              fun playBreak() { if (brk.isNotEmpty()) sp?.play(brk.random(), 0.6f, 0.6f, 1, 0, 1f) }
-              fun playBoom() { if (boom.isNotEmpty()) sp?.play(boom.random(), 1f, 1f, 1, 0, 1f) }
-
-              override fun onResume() {
-                  super.onResume()
-                  game?.paused = false
-                  try {
-                      if (music == null) {
-                          val mf = (assets.list("Data/Music") ?: emptyArray()).firstOrNull() ?: return
-                          val afd = assets.openFd("Data/Music/$mf")
-                          val m = MediaPlayer()
-                          m.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                          afd.close()
-                          m.isLooping = true
-                          m.setVolume(0.35f, 0.35f)
-                          m.prepare()
-                          music = m
-                      }
-                      if (farewell == null) music?.start() else farewell?.start()
-                  } catch (_: Exception) {}
-              }
-
-              override fun onPause() {
-                  super.onPause()
-                  game?.paused = true
-                  try { music?.pause() } catch (_: Exception) {}
-                  try { farewell?.pause() } catch (_: Exception) {}
-              }
-
-              override fun onDestroy() {
-                  super.onDestroy()
-                  game?.stop()
-                  music?.release(); music = null
-                  try { farewell?.release() } catch (_: Exception) {}
-                  farewell = null
-                  sp?.release(); sp = null
+          class IntBuf {
+              var a = IntArray(4096)
+              var n = 0
+              fun add(v: Int) {
+                  if (n == a.size) a = a.copyOf(a.size * 2)
+                  a[n++] = v
               }
           }
+
+          class FloatBuf {
+              var a = FloatArray(4096)
+              var n = 0
+              fun add(v: Float) {
+                  if (n == a.size) a = a.copyOf(a.size * 2)
+                  a[n++] = v
+              }
+          }
+
+          /** Immutable description of the ship layout. It is replaced as one object so the renderer never sees half a ship. */
+          class Geo(
+              val w: Int, val h: Int, val cell: Float, val n: Int,
+              val grid: IntArray, val gxI: IntArray, val gyI: IntArray, val col: IntArray
+          )
 
           private val SIN_T = FloatArray(4097) { sin(it * (2f * Math.PI.toFloat() / 4096f)) }
           private fun fsin(a: Float): Float {
@@ -342,52 +166,54 @@ jobs:
               return SIN_T[i] + (SIN_T[i + 1] - SIN_T[i]) * fr
           }
 
+          class Snap {
+              var n = 0
+              var geo: Geo? = null
+              var px = FloatArray(0); var py = FloatArray(0)
+              var alive = BooleanArray(0); var hasR = BooleanArray(0); var hasD = BooleanArray(0)
+              var water = FloatArray(0)
+          }
+
           class Sim {
               val lock = Any()
-              var n = 0; var ns = 0; var w = 0; var h = 0
+              @Volatile var geo: Geo = Geo(1, 1, 1f, 0, IntArray(1) { -1 }, IntArray(0), IntArray(0), IntArray(0))
+              var n = 0; var ns = 0; var nsShort = 0
+              var w = 0; var h = 0
               var px = FloatArray(0); var py = FloatArray(0); var qx = FloatArray(0); var qy = FloatArray(0)
               var alive = BooleanArray(0); var water = FloatArray(0); var broken = IntArray(0); var buoy = FloatArray(0)
               var hasR = BooleanArray(0); var hasD = BooleanArray(0)
-              var col = IntArray(0)
-              var grid = IntArray(0)
-              var sa = IntArray(0); var sb = IntArray(0); var sk = IntArray(0)
+              var grid = IntArray(0); var gxI = IntArray(0); var gyI = IntArray(0)
+              var sa = IntArray(0); var sb = IntArray(0); var sk = IntArray(0); var sj = IntArray(0)
               var rest = FloatArray(0); var lim = FloatArray(0); var sAlive = BooleanArray(0)
-              var gxI = IntArray(0); var gyI = IntArray(0)
-              var rv = FloatArray(0); var rc = IntArray(0); var quads = 0
-              var dirty = true
-              var nsShort = 0
+              var shortCnt = 0
               @Volatile var cell = 1f
               @Volatile var ww = 0f
               @Volatile var wh = 0f
               @Volatile var loading = false
+              @Volatile var shipH = 0f
 
               val rlock = Any()
               val queue = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
               @Volatile var iterLimit = 20
               private var tuneCount = 0
-              class Snap { var n = 0; var px = FloatArray(0); var py = FloatArray(0); var alive = BooleanArray(0); var hasR = BooleanArray(0); var hasD = BooleanArray(0) }
+
               private val snaps = arrayOf(Snap(), Snap(), Snap())
               private var wI = 0; private var rI = 1; private var readyI = 2; private var fresh = false
               private val releaseCmd: () -> Unit = { gIdx = -1 }
               fun post(r: () -> Unit) { queue.add(r) }
               fun release() { queue.add(releaseCmd) }
               fun tune(ms: Long) {
-                  if (ms > 14) { iterLimit = max(5, iterLimit - 1); tuneCount = 0 }
+                  if (ms > 14) { iterLimit = max(6, iterLimit - 1); tuneCount = 0 }
                   else if (ms < 8) { tuneCount++; if (tuneCount >= 60) { tuneCount = 0; iterLimit = min(20, iterLimit + 1) } }
                   else tuneCount = 0
               }
-              private fun publish() {
-                  val s = snaps[wI]
-                  if (s.px.size != n) { s.px = FloatArray(n); s.py = FloatArray(n); s.alive = BooleanArray(n); s.hasR = BooleanArray(n); s.hasD = BooleanArray(n) }
-                  System.arraycopy(px, 0, s.px, 0, n); System.arraycopy(py, 0, s.py, 0, n)
-                  System.arraycopy(alive, 0, s.alive, 0, n); System.arraycopy(hasR, 0, s.hasR, 0, n); System.arraycopy(hasD, 0, s.hasD, 0, n)
-                  s.n = n
-                  synchronized(rlock) { val t = wI; wI = readyI; readyI = t; fresh = true }
-              }
+
               var frame = 0
               var avgY0 = Float.NaN
               @Volatile var sinking = false
               @Volatile var cenY = 0f
+              @Volatile var cenX = 0f
+              @Volatile var floodFrac = 0f
               var time = 0f
               @Volatile var breaks = 0
               @Volatile var gIdx = -1
@@ -396,134 +222,290 @@ jobs:
               val g = 9.8f
               val floorY = -520f
 
+              // leaks for the spray effect (world coordinates), filled by the physics thread
+              @Volatile var leakN = 0
+              val leakX = FloatArray(80)
+              val leakY = FloatArray(80)
+              val leakD = FloatArray(80)
+
               fun surf(x: Float): Float = 0.6f * fsin(0.045f * x + time * 1.1f) + 0.3f * fsin(0.12f * x - time * 0.7f)
 
+              private fun publish() {
+                  val s = snaps[wI]
+                  if (s.px.size != n) {
+                      s.px = FloatArray(n); s.py = FloatArray(n); s.alive = BooleanArray(n)
+                      s.hasR = BooleanArray(n); s.hasD = BooleanArray(n); s.water = FloatArray(n)
+                  }
+                  System.arraycopy(px, 0, s.px, 0, n); System.arraycopy(py, 0, s.py, 0, n)
+                  System.arraycopy(alive, 0, s.alive, 0, n); System.arraycopy(hasR, 0, s.hasR, 0, n)
+                  System.arraycopy(hasD, 0, s.hasD, 0, n); System.arraycopy(water, 0, s.water, 0, n)
+                  s.n = n
+                  s.geo = geo
+                  synchronized(rlock) { val t = wI; wI = readyI; readyI = t; fresh = true }
+              }
+
+              /** Builds a new ship from a structure bitmap. Heavy work happens on local data, then it is swapped in. */
               fun load(st: Bitmap, tex: Bitmap?, mats: Map<Int, Mat>) {
-                  synchronized(lock) {
+                  loading = true
+                  try {
                       val sw = st.width; val sh = st.height
+                      if (sw < 1 || sh < 1 || sw.toLong() * sh > 4000000L) throw IllegalArgumentException("Ship image is too large: " + sw + "x" + sh)
                       var pix = IntArray(sw * sh)
                       st.getPixels(pix, 0, sw, 0, 0, sw, sh)
                       var vc = 0
                       for (c in pix) if ((c ushr 24) >= 128 && mats.containsKey(c and 0xFFFFFF)) vc++
-                      // very big ships are simulated on a coarser grid (same world size, fewer particles) so they stay smooth
-                      val sc = if (vc > 24000) 3 else if (vc > 8500) 2 else 1
+                      if (vc == 0) throw IllegalArgumentException("No ship material pixels were found in this image")
+                      // only huge ships use a coarser grid; thin parts are kept alive on it
+                      val sc = if (vc > 36000) 3 else if (vc > 18000) 2 else 1
+                      val lw: Int; val lh: Int
                       if (sc > 1) {
                           val cw = (sw + sc - 1) / sc; val chh = (sh + sc - 1) / sc
                           val cp = IntArray(cw * chh)
                           for (cy in 0 until chh) for (cx in 0 until cw) {
                               var best = 0
                               for (t in 0 until sc * sc) {
-                                  val xx = cx * sc + (t % sc + sc / 2) % sc
-                                  val yy = cy * sc + (t / sc + sc / 2) % sc
+                                  val xx = cx * sc + t % sc
+                                  val yy = cy * sc + t / sc
                                   if (xx >= sw || yy >= sh) continue
                                   val c = pix[yy * sw + xx]
                                   if ((c ushr 24) >= 128 && mats.containsKey(c and 0xFFFFFF)) { best = c; break }
                               }
                               cp[cy * cw + cx] = best
                           }
-                          pix = cp; w = cw; h = chh
-                      } else { w = sw; h = sh }
-                      cell = sc.toFloat(); ww = w * cell; wh = h * cell
-                      grid = IntArray(w * h) { -1 }
+                          pix = cp; lw = cw; lh = chh
+                      } else { lw = sw; lh = sh }
+                      val cl = sc.toFloat()
+                      val grd = IntArray(lw * lh) { -1 }
                       var cnt = 0
                       for (i in pix.indices) {
                           val c = pix[i]
-                          if ((c ushr 24) >= 128 && mats.containsKey(c and 0xFFFFFF)) { grid[i] = cnt; cnt++ }
+                          if ((c ushr 24) >= 128 && mats.containsKey(c and 0xFFFFFF)) { grd[i] = cnt; cnt++ }
                       }
-                      n = cnt
-                      px = FloatArray(n); py = FloatArray(n); qx = FloatArray(n); qy = FloatArray(n)
-                      alive = BooleanArray(n); water = FloatArray(n); broken = IntArray(n); buoy = FloatArray(n)
-                      hasR = BooleanArray(n); hasD = BooleanArray(n); col = IntArray(n)
-                      gxI = IntArray(n); gyI = IntArray(n)
-                      val strength = FloatArray(n)
-                      var anyHull = false
-                      var minY = 1e9f; var maxAll = -1e9f; var maxHull = -1e9f
-                      for (y in 0 until h) for (x in 0 until w) {
-                          val gi = grid[y * w + x]
+                      val nn = cnt
+                      val npx = FloatArray(nn); val npy = FloatArray(nn)
+                      val nqx = FloatArray(nn); val nqy = FloatArray(nn)
+                      val nalive = BooleanArray(nn); val nwater = FloatArray(nn); val nbroken = IntArray(nn); val nbuoy = FloatArray(nn)
+                      val nhasR = BooleanArray(nn); val nhasD = BooleanArray(nn); val ncol = IntArray(nn)
+                      val ngx = IntArray(nn); val ngy = IntArray(nn)
+                      val strength = FloatArray(nn)
+                      var minY = 1e9f
+                      for (y in 0 until lh) for (x in 0 until lw) {
+                          val gi = grd[y * lw + x]
                           if (gi < 0) continue
-                          val m = mats[pix[y * w + x] and 0xFFFFFF]!!
-                          px[gi] = (x - w / 2f) * cell
-                          py[gi] = (h - y).toFloat() * cell
-                          qx[gi] = px[gi]; qy[gi] = py[gi]
-                          gxI[gi] = x; gyI[gi] = y
-                          alive[gi] = true; hasR[gi] = true; hasD[gi] = true
-                          buoy[gi] = m.buoy
+                          val m = mats[pix[y * lw + x] and 0xFFFFFF]!!
+                          npx[gi] = (x - lw / 2f) * cl
+                          npy[gi] = (lh - y).toFloat() * cl
+                          nqx[gi] = npx[gi]; nqy[gi] = npy[gi]
+                          ngx[gi] = x; ngy[gi] = y
+                          nalive[gi] = true; nhasR[gi] = true; nhasD[gi] = true
+                          nbuoy[gi] = m.buoy
                           strength[gi] = m.strength
-                          if (py[gi] < minY) minY = py[gi]
-                          if (py[gi] > maxAll) maxAll = py[gi]
-                          if (m.hull) { anyHull = true; if (py[gi] > maxHull) maxHull = py[gi] }
+                          if (npy[gi] < minY) minY = npy[gi]
                           var c = m.color or (0xFF shl 24)
                           if (tex != null) {
-                              val tx = ((x + 0.5f) / w * tex.width).toInt().coerceIn(0, tex.width - 1)
-                              val ty = ((y + 0.5f) / h * tex.height).toInt().coerceIn(0, tex.height - 1)
+                              val tx = ((x + 0.5f) / lw * tex.width).toInt().coerceIn(0, tex.width - 1)
+                              val ty = ((y + 0.5f) / lh * tex.height).toInt().coerceIn(0, tex.height - 1)
                               val tc = tex.getPixel(tx, ty)
                               if ((tc ushr 24) > 30) c = tc or (0xFF shl 24)
                           }
-                          col[gi] = c
+                          ncol[gi] = c
                       }
-                      if (n > 0) {
-                          // put the waterline at ~45% of the hull height and balance buoyancy so the ship floats there
-                          val wl = if (anyHull) minY + 0.45f * (maxHull - minY) else minY + 0.3f * (maxAll - minY)
-                          var sumB = 0f
-                          for (i in 0 until n) {
-                              py[i] -= wl; qy[i] = py[i]
-                              if (py[i] < 0f) sumB += buoy[i]
-                          }
-                          val k = if (sumB > 0f) (n / sumB).coerceIn(0.5f, 8f) else 1f
-                          for (i in 0 until n) buoy[i] *= k
+
+                      // ---- waterline: the "bulk" of the ship (rows that are at least 60% as wide as the widest row) floats half submerged
+                      var rowMax = 0
+                      val rows = IntArray(lh)
+                      var topRow = -1; var botRow = -1
+                      for (y in 0 until lh) {
+                          var c2 = 0
+                          for (x in 0 until lw) if (grd[y * lw + x] >= 0) c2++
+                          rows[y] = c2
+                          if (c2 > rowMax) rowMax = c2
+                          if (c2 > 0) { if (topRow < 0) topRow = y; botRow = y }
                       }
-                      val maxS = n * 8 + 8
-                      sa = IntArray(maxS); sb = IntArray(maxS); sk = IntArray(maxS)
-                      rest = FloatArray(maxS); lim = FloatArray(maxS); sAlive = BooleanArray(maxS)
-                      ns = 0
+                      var bulkTop = botRow
+                      for (y in botRow downTo topRow) if (rows[y] * 10 >= rowMax * 6) bulkTop = y
+                      val bulk = (botRow - bulkTop + 1).toFloat() * cl
+                      val tot = (botRow - topRow + 1).toFloat() * cl
+                      var draft = 0.5f * bulk
+                      if (draft > 0.36f * tot) draft = 0.36f * tot
+                      if (draft < 1.5f * cl) draft = 1.5f * cl
+                      val wl = minY + draft
+                      var sumB = 0f
+                      for (i in 0 until nn) {
+                          npy[i] -= wl; nqy[i] = npy[i]
+                          if (npy[i] < 0f) sumB += nbuoy[i]
+                      }
+                      val kk = if (sumB > 0f) (nn / sumB).coerceIn(0.5f, 8f) else 1f
+                      for (i in 0 until nn) nbuoy[i] *= kk
+
+                      // ---- springs
+                      val A = IntBuf(); val B = IntBuf(); val K = IntBuf(); val J = IntBuf()
+                      val R = FloatBuf(); val L = FloatBuf()
                       val ddx = intArrayOf(1, 0, 1, -1)
                       val ddy = intArrayOf(0, 1, 1, 1)
-                      for (y in 0 until h) for (x in 0 until w) {
-                          val a = grid[y * w + x]
+                      for (y in 0 until lh) for (x in 0 until lw) {
+                          val a = grd[y * lw + x]
                           if (a < 0) continue
                           for (k in 0..3) {
                               val xx = x + ddx[k]; val yy = y + ddy[k]
-                              if (xx < 0 || xx >= w || yy >= h) continue
-                              val b = grid[yy * w + xx]
+                              if (xx < 0 || xx >= lw || yy >= lh) continue
+                              val b = grd[yy * lw + xx]
                               if (b < 0) continue
-                              sa[ns] = a; sb[ns] = b; sk[ns] = k
-                              rest[ns] = (if (k >= 2) 1.4142135f else 1f) * cell
-                              lim[ns] = 0.15f + 2.5f * (strength[a] + strength[b]) / 2f
-                              sAlive[ns] = true
-                              ns++
+                              A.add(a); B.add(b); K.add(k); J.add(0)
+                              R.add((if (k >= 2) 1.4142135f else 1f) * cl)
+                              L.add(0.15f + 2.5f * (strength[a] + strength[b]) / 2f)
                           }
                       }
-                      nsShort = ns
-                      // long beams (4px and 8px, horizontal + vertical) make the hull stiff like real steel
+                      // ---- weld loose parts that only float next to the ship (gaps of up to 2 cells) so nothing falls through the hull
+                      val lab = IntArray(lw * lh) { -1 }
+                      val stack = IntArray(lw * lh)
+                      var nl = 0
+                      for (i in 0 until lw * lh) {
+                          if (grd[i] < 0 || lab[i] >= 0) continue
+                          var sp = 0
+                          stack[sp++] = i; lab[i] = nl
+                          while (sp > 0) {
+                              val cur = stack[--sp]
+                              val cx = cur % lw; val cy = cur / lw
+                              for (dy in -1..1) for (dx in -1..1) {
+                                  val xx = cx + dx; val yy = cy + dy
+                                  if (xx < 0 || yy < 0 || xx >= lw || yy >= lh) continue
+                                  val id = yy * lw + xx
+                                  if (grd[id] < 0 || lab[id] >= 0) continue
+                                  lab[id] = nl; stack[sp++] = id
+                              }
+                          }
+                          nl++
+                      }
+                      if (nl > 1) {
+                          for (y in 0 until lh) for (x in 0 until lw) {
+                              val a = grd[y * lw + x]
+                              if (a < 0) continue
+                              val la = lab[y * lw + x]
+                              for (dy in 0..3) for (dx in -3..3) {
+                                  if (dy == 0 && dx <= 0) continue
+                                  val xx = x + dx; val yy = y + dy
+                                  if (xx < 0 || yy < 0 || xx >= lw || yy >= lh) continue
+                                  val b = grd[yy * lw + xx]
+                                  if (b < 0 || lab[yy * lw + xx] == la) continue
+                                  val d = sqrt((dx * dx + dy * dy).toFloat())
+                                  if (d > 3.3f) continue
+                                  A.add(a); B.add(b); K.add(9); J.add(0)
+                                  R.add(d * cl); L.add(0.5f)
+                              }
+                          }
+                      }
+                      val shortCount = A.n
+                      // ---- long straight beams make the hull stiff
                       val lL = intArrayOf(4, 4, 8, 8)
                       val lH = booleanArrayOf(true, false, true, false)
-                      for (y in 0 until h) for (x in 0 until w) {
-                          val a = grid[y * w + x]
+                      for (y in 0 until lh) for (x in 0 until lw) {
+                          val a = grd[y * lw + x]
                           if (a < 0) continue
                           for (j in 0..3) {
-                              val L = lL[j]
-                              val xx = if (lH[j]) x + L else x
-                              val yy = if (lH[j]) y else y + L
-                              if (xx >= w || yy >= h) continue
+                              val len = lL[j]
+                              val xx = if (lH[j]) x + len else x
+                              val yy = if (lH[j]) y else y + len
+                              if (xx >= lw || yy >= lh) continue
                               var ok = true
-                              for (t in 1..L) {
+                              for (t in 1..len) {
                                   val ix = if (lH[j]) x + t else x
                                   val iy = if (lH[j]) y else y + t
-                                  if (grid[iy * w + ix] < 0) { ok = false; break }
+                                  if (grd[iy * lw + ix] < 0) { ok = false; break }
                               }
                               if (!ok) continue
-                              sa[ns] = a; sb[ns] = grid[yy * w + xx]; sk[ns] = 4 + j
-                              rest[ns] = L * cell
-                              lim[ns] = 1e6f
-                              sAlive[ns] = true
-                              ns++
+                              A.add(a); B.add(grd[yy * lw + xx]); K.add(4 + j); J.add(0)
+                              R.add(len * cl); L.add(1e6f)
                           }
                       }
-                      time = 0f; gIdx = -1; dirty = true
-                      frame = 0; avgY0 = Float.NaN; sinking = false; cenY = 0f
-                      for (sn in snaps) sn.n = 0
-                      synchronized(rlock) { fresh = false }
-                      publish()
+                      // ---- joint bracing: thin masts, sails and rails get bending stiffness so they stop folding over
+                      val nx = intArrayOf(1, 1, 0, -1, -1, -1, 0, 1)
+                      val ny = intArrayOf(0, 1, 1, 1, 0, -1, -1, -1)
+                      val dist = IntArray(lw * lh)
+                      val bq = IntArray(lw * lh)
+                      val nb = IntArray(8); val grp = IntArray(8); val gid = IntArray(8); val gmap = IntArray(8)
+                      val CAP = 14
+                      val cells = Array(4) { IntArray(CAP) }
+                      val cc = IntArray(4)
+                      for (y in 0 until lh) for (x in 0 until lw) {
+                          val p = grd[y * lw + x]
+                          if (p < 0) continue
+                          var nbc = 0
+                          for (d in 0 until 8) {
+                              val xx = x + nx[d]; val yy = y + ny[d]
+                              if (xx < 0 || yy < 0 || xx >= lw || yy >= lh) continue
+                              if (grd[yy * lw + xx] >= 0) { nb[nbc] = d; nbc++ }
+                          }
+                          if (nbc < 2) continue
+                          for (i in 0 until nbc) grp[i] = i
+                          for (pass in 0 until 8) for (i in 0 until nbc) for (j in i + 1 until nbc) {
+                              val ex = abs(nx[nb[i]] - nx[nb[j]]); val ey = abs(ny[nb[i]] - ny[nb[j]])
+                              if (ex <= 1 && ey <= 1) { val m = min(grp[i], grp[j]); grp[i] = m; grp[j] = m }
+                          }
+                          var ng = 0
+                          for (i in 0 until 8) gmap[i] = -1
+                          for (i in 0 until nbc) { if (gmap[grp[i]] < 0) { gmap[grp[i]] = ng; ng++ }; gid[i] = gmap[grp[i]] }
+                          if (ng < 2) continue
+                          val gUse = min(ng, 4)
+                          for (g2 in 0 until gUse) {
+                              cc[g2] = 0
+                              java.util.Arrays.fill(dist, -1)
+                              dist[y * lw + x] = 0
+                              var qh = 0; var qt = 0
+                              for (i in 0 until nbc) if (gid[i] == g2) {
+                                  val xx = x + nx[nb[i]]; val yy = y + ny[nb[i]]
+                                  dist[yy * lw + xx] = 1; bq[qt++] = yy * lw + xx
+                              }
+                              while (qh < qt) {
+                                  val cur = bq[qh++]
+                                  val cx = cur % lw; val cy = cur / lw
+                                  if (cc[g2] < CAP) { cells[g2][cc[g2]] = grd[cur]; cc[g2]++ }
+                                  if (dist[cur] >= 3) continue
+                                  for (d in 0 until 8) {
+                                      val xx = cx + nx[d]; val yy = cy + ny[d]
+                                      if (xx < 0 || yy < 0 || xx >= lw || yy >= lh) continue
+                                      val id = yy * lw + xx
+                                      if (grd[id] < 0 || dist[id] >= 0) continue
+                                      dist[id] = dist[cur] + 1; bq[qt++] = id
+                                  }
+                              }
+                          }
+                          for (g1 in 0 until gUse) for (g2 in g1 + 1 until gUse) for (i in 0 until cc[g1]) for (j in 0 until cc[g2]) {
+                              val a = cells[g1][i]; val b = cells[g2][j]
+                              val ex = (ngx[a] - ngx[b]).toFloat(); val ey = (ngy[a] - ngy[b]).toFloat()
+                              val d = sqrt(ex * ex + ey * ey)
+                              if (d > 7.5f) continue
+                              A.add(a); B.add(b); K.add(8); J.add(p)
+                              R.add(d * cl); L.add(1e6f)
+                          }
+                      }
+                      val total = A.n
+                      val nsa = A.a.copyOf(total); val nsb = B.a.copyOf(total); val nsk = K.a.copyOf(total); val nsj = J.a.copyOf(total)
+                      val nrest = R.a.copyOf(total); val nlim = L.a.copyOf(total)
+                      val nsAlive = BooleanArray(total) { true }
+                      val ngeo = Geo(lw, lh, cl, nn, grd, ngx, ngy, ncol)
+
+                      synchronized(lock) {
+                          n = nn; ns = total; nsShort = shortCount
+                          w = lw; h = lh
+                          px = npx; py = npy; qx = nqx; qy = nqy
+                          alive = nalive; water = nwater; broken = nbroken; buoy = nbuoy
+                          hasR = nhasR; hasD = nhasD
+                          grid = grd; gxI = ngx; gyI = ngy
+                          sa = nsa; sb = nsb; sk = nsk; sj = nsj
+                          rest = nrest; lim = nlim; sAlive = nsAlive
+                          geo = ngeo
+                          cell = cl; ww = lw * cl; wh = lh * cl
+                          shipH = tot
+                          time = 0f; gIdx = -1
+                          frame = 0; avgY0 = Float.NaN; sinking = false; cenY = 0f; floodFrac = 0f; leakN = 0
+                          breaks = 0
+                          for (sn in snaps) { sn.n = 0; sn.geo = null }
+                          synchronized(rlock) { fresh = false }
+                          publish()
+                      }
+                  } finally {
+                      loading = false
                   }
               }
 
@@ -534,7 +516,7 @@ jobs:
                       time += dt
                       val sub = 2
                       val hh = dt / sub
-                      val iters = min(iterLimit, (1400000 / (max(ns, 1) * sub)).coerceIn(5, 20))
+                      val iters = min(iterLimit, (1400000 / (max(ns, 1) * sub)).coerceIn(6, 20))
                       for (s in 0 until sub) {
                           integrate(hh)
                           for (iter in 0 until iters) {
@@ -549,41 +531,59 @@ jobs:
                           if (gi2 >= 0 && gi2 < n && alive[gi2]) { qx[gi2] = px[gi2]; qy[gi2] = py[gi2] }
                       }
                       checkBreaks()
-                      if ((frame and 1) == 0) flood(dt * 2f)
+                      flood(dt)
                       frame++
+                      if (frame % 6 == 0) leaks()
                       if (frame % 20 == 0) stats()
                       publish()
                   }
               }
 
               private fun stats() {
-                  var cnt = 0; var sy = 0f; var fl = 0
+                  var cnt = 0; var sy = 0f; var sx = 0f; var fl = 0
                   for (i in 0 until n) {
                       if (!alive[i]) continue
-                      cnt++; sy += py[i]
+                      cnt++; sy += py[i]; sx += px[i]
                       if (water[i] > 0.4f) fl++
                   }
                   if (cnt == 0) return
                   val ay = sy / cnt
                   cenY = ay
+                  cenX = sx / cnt
+                  floodFrac = fl.toFloat() / n
                   if (avgY0.isNaN()) { if (frame >= 60) avgY0 = ay; return }
                   if (!sinking && ((ay < avgY0 - max(6f, 0.08f * wh) && fl > n / 50) || fl > n / 4)) sinking = true
+              }
+
+              private fun leaks() {
+                  var c = 0
+                  var seen = 0
+                  for (i in 0 until n) {
+                      if (!alive[i] || broken[i] == 0) continue
+                      val sy = surf(px[i])
+                      if (py[i] >= sy || water[i] > 0.97f) continue
+                      seen++
+                      // keep a spread sample of up to 80 breaches
+                      if (c < 80) { leakX[c] = px[i]; leakY[c] = py[i]; leakD[c] = sy - py[i]; c++ }
+                      else if (seen % 7 == 0) { val k = seen % 80; leakX[k] = px[i]; leakY[k] = py[i]; leakD[k] = sy - py[i] }
+                  }
+                  leakN = c
               }
 
               private fun integrate(hh: Float) {
                   val gdt = hh * hh
                   for (i in 0 until n) {
                       if (!alive[i]) continue
-                      if (!(px[i] > -100000f && px[i] < 100000f && py[i] > -100000f && py[i] < 100000f)) { alive[i] = false; dirty = true; continue }
+                      if (!(px[i] > -100000f && px[i] < 100000f && py[i] > -100000f && py[i] < 100000f)) { alive[i] = false; continue }
                       var vx = (px[i] - qx[i]) * 0.9995f
                       var vy = (py[i] - qy[i]) * 0.9995f
                       var ay = -g
                       val depth = surf(px[i]) - py[i]
                       if (depth > -0.5f) {
-                          val sb = ((depth + 0.5f) / 1.5f).coerceIn(0f, 1f)
-                          ay += g * buoy[i] * (1f - min(1f, water[i])) * sb
+                          val sb2 = ((depth + 0.5f) / 1.5f).coerceIn(0f, 1f)
+                          ay += g * buoy[i] * (1f - min(1f, water[i])) * sb2
                           val dr = 0.985f + 0.011f * (depth / 30f).coerceIn(0f, 1f)
-                          val d2 = 1f - (1f - dr) * sb
+                          val d2 = 1f - (1f - dr) * sb2
                           vx *= d2; vy *= d2
                       }
                       vx = vx.coerceIn(-0.9f, 0.9f); vy = vy.coerceIn(-0.9f, 0.9f)
@@ -620,7 +620,6 @@ jobs:
                   broken[sa[s]]++; broken[sb[s]]++
                   if (sk[s] == 0) hasR[sa[s]] = false
                   if (sk[s] == 1) hasD[sa[s]] = false
-                  dirty = true
                   breaks++
               }
 
@@ -628,10 +627,11 @@ jobs:
                   val a = sa[s]
                   if (!alive[a] || !alive[sb[s]]) return false
                   val k = sk[s]
+                  if (k == 8) { val j = sj[s]; return alive[j] && broken[j] == 0 }
                   val horiz = (k == 4 || k == 6)
-                  val L = if (k < 6) 4 else 8
+                  val len = if (k < 6) 4 else 8
                   val x = gxI[a]; val y = gyI[a]
-                  for (t in 0 until L) {
+                  for (t in 0 until len) {
                       val i = if (horiz) grid[y * w + x + t] else grid[(y + t) * w + x]
                       if (i < 0 || !alive[i] || !(if (horiz) hasR[i] else hasD[i])) return false
                   }
@@ -653,22 +653,53 @@ jobs:
                   }
               }
 
+              /**
+               * Water enters through breaches below the sea surface, falls down through the ship quickly and
+               * spreads sideways until it levels out. Every cell keeps its own water level (0..1) that the renderer shows.
+               */
               private fun flood(dt: Float) {
                   for (i in 0 until n) {
-                      if (alive[i] && broken[i] > 0 && py[i] < surf(px[i])) water[i] = min(1f, water[i] + 0.5f * dt)
+                      if (!alive[i] || broken[i] == 0) continue
+                      val depth = surf(px[i]) - py[i]
+                      if (depth > 0f && water[i] < 1f) {
+                          val rate = 1.6f + 2.4f * (depth / 30f).coerceIn(0f, 1f)
+                          water[i] = min(1f, water[i] + rate * dt)
+                      }
                   }
-                  for (s in 0 until nsShort) {
+                  val down = 7f * dt
+                  val side = 3f * dt
+                  for (q in 0 until nsShort) {
+                      val s = if ((frame and 1) == 0) q else nsShort - 1 - q
                       if (!sAlive[s]) continue
                       val a = sa[s]; val b = sb[s]
                       val wa = water[a]; val wb = water[b]
                       if (wa == wb) continue
-                      val hi = if (wa > wb) a else b
-                      val lo = if (wa > wb) b else a
-                      if (py[lo] > py[hi] + 1.5f) continue
-                      val fl = dt * (water[hi] - water[lo])
-                      water[lo] += fl
-                      water[hi] -= fl * 0.3f
+                      if (wa < 0.01f && wb < 0.01f) continue
+                      val dy = py[a] - py[b]
+                      val hi: Int; val lo: Int
+                      if (wa > wb) { hi = a; lo = b } else { hi = b; lo = a }
+                      val upper = if (dy > 0f) a else b
+                      val lower = if (dy > 0f) b else a
+                      val amount: Float
+                      if (abs(dy) < 1.2f * cell) {
+                          // same height: level out
+                          amount = (water[hi] - water[lo]) * side * 0.5f
+                      } else if (water[upper] > water[lower]) {
+                          // water above the lower cell falls into it
+                          val room = 1f - water[lower]
+                          val f = min(water[upper], room) * down
+                          water[upper] -= f; water[lower] += f
+                          continue
+                      } else {
+                          // lower cell is fuller than the upper one: only pressure from a full cell pushes water up slowly
+                          if (water[lower] < 0.98f) continue
+                          amount = (water[lower] - water[upper]) * side * 0.15f
+                          water[lower] -= amount; water[upper] += amount
+                          continue
+                      }
+                      water[hi] -= amount; water[lo] += amount
                   }
+                  for (i in 0 until n) { if (water[i] < 0f) water[i] = 0f else if (water[i] > 1f) water[i] = 1f }
               }
 
               fun grab(x: Float, y: Float, r: Float) {
@@ -697,7 +728,7 @@ jobs:
                           val dx = px[i] - x; val dy = py[i] - y
                           if (dx * dx + dy * dy < r2) { alive[i] = false; killed = true }
                       }
-                      if (killed) { cleanSprings(); dirty = true }
+                      if (killed) cleanSprings()
                   }
               }
 
@@ -715,17 +746,25 @@ jobs:
                           if (d < r * 0.25f) alive[i] = false
                       }
                       cleanSprings()
-                      dirty = true
                   }
               }
+
+              // ---- rendering buffers (filled on the UI thread from the latest snapshot)
+              var rv = FloatArray(0); var rc = IntArray(0); var quads = 0
+              var wv = FloatArray(0); var wc = IntArray(0); var wquads = 0
 
               fun prepare() {
                   synchronized(rlock) { if (fresh) { val t = rI; rI = readyI; readyI = t; fresh = false } }
                   val sn = snaps[rI]
-                  val cn = min(sn.n, n)
-                  val px = sn.px; val py = sn.py; val alive = sn.alive; val hasR = sn.hasR; val hasD = sn.hasD
-                  if (rv.size != 8 * n) { rv = FloatArray(8 * n); rc = IntArray(4 * n) }
+                  val gg = sn.geo
+                  if (gg == null || sn.n == 0 || sn.n != gg.n) { quads = 0; wquads = 0; return }
+                  val cn = sn.n
+                  val px = sn.px; val py = sn.py; val alive = sn.alive; val hasR = sn.hasR; val hasD = sn.hasD; val wat = sn.water
+                  val grid = gg.grid; val gxI = gg.gxI; val gyI = gg.gyI; val col = gg.col
+                  val w = gg.w; val h = gg.h; val cell = gg.cell
+                  if (rv.size < 8 * cn) { rv = FloatArray(8 * cn); rc = IntArray(4 * cn); wv = FloatArray(8 * cn); wc = IntArray(4 * cn) }
                   var k = 0
+                  var kw = 0
                   for (i in 0 until cn) {
                       if (!alive[i]) continue
                       val x = gxI[i]; val y = gyI[i]
@@ -747,40 +786,246 @@ jobs:
                       val hx = exx * 0.56f; val hy = exy * 0.56f
                       val vx = eyx * 0.56f; val vy = eyy * 0.56f
                       if (hx != hx || hy != hy || vx != vx || vy != vy || px[i] != px[i] || py[i] != py[i]) continue
+                      val x0 = px[i] - hx + vx; val y0 = py[i] - hy + vy
+                      val x1 = px[i] + hx + vx; val y1 = py[i] + hy + vy
+                      val x2 = px[i] - hx - vx; val y2 = py[i] - hy - vy
+                      val x3 = px[i] + hx - vx; val y3 = py[i] + hy - vy
                       val o = k * 8
-                      rv[o] = px[i] - hx + vx; rv[o + 1] = py[i] - hy + vy
-                      rv[o + 2] = px[i] + hx + vx; rv[o + 3] = py[i] + hy + vy
-                      rv[o + 4] = px[i] - hx - vx; rv[o + 5] = py[i] - hy - vy
-                      rv[o + 6] = px[i] + hx - vx; rv[o + 7] = py[i] + hy - vy
+                      rv[o] = x0; rv[o + 1] = y0; rv[o + 2] = x1; rv[o + 3] = y1
+                      rv[o + 4] = x2; rv[o + 5] = y2; rv[o + 6] = x3; rv[o + 7] = y3
                       val c0 = col[i]
                       val o4 = k * 4
                       rc[o4] = c0; rc[o4 + 1] = c0; rc[o4 + 2] = c0; rc[o4 + 3] = c0
                       k++
+                      val wv0 = wat[i]
+                      if (wv0 > 0.04f) {
+                          val ow = kw * 8
+                          wv[ow] = x0; wv[ow + 1] = y0; wv[ow + 2] = x1; wv[ow + 3] = y1
+                          wv[ow + 4] = x2; wv[ow + 5] = y2; wv[ow + 6] = x3; wv[ow + 7] = y3
+                          val a = (min(1f, wv0) * 170f).toInt().coerceIn(0, 255)
+                          val wcol = (a shl 24) or 0x1A6FC8
+                          val o4w = kw * 4
+                          wc[o4w] = wcol; wc[o4w + 1] = wcol; wc[o4w + 2] = wcol; wc[o4w + 3] = wcol
+                          kw++
+                      }
                   }
                   quads = k
+                  wquads = kw
               }
           }
+          EOF
+
+          cat > "$P/java/com/floatingsandbox/mobile/ShipStore.kt" <<'EOF'
+          package com.floatingsandbox.mobile
+
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import org.json.JSONObject
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.io.InputStream
+          import java.util.zip.ZipFile
+
+          class VFile(val name: String, val size: Long, val open: () -> InputStream?)
+
+          class Container(val label: String) {
+              val files = ArrayList<VFile>()
+              val byName = HashMap<String, VFile>()
+              fun add(f: VFile) { files.add(f); byName[f.name.lowercase()] = f }
+              fun find(n: String): VFile? = byName[n.replace('\\', '/').substringAfterLast('/').lowercase()]
+          }
+
+          class ShipEntry(val name: String, val saved: Boolean, val st: VFile, val tex: VFile?)
+
+          class Track(val label: String, val ext: String, val file: File?, val vf: VFile?, val size: Long)
+
+          class ShipStore(private val act: MainActivity) {
+              val obbDir: File = (act.obbDir ?: File(act.getExternalFilesDir(null), "obb")).also { try { it.mkdirs() } catch (_: Throwable) {} }
+              val ships = ArrayList<ShipEntry>()
+              val tracks = ArrayList<Track>()
+              var archives = 0
+              var looseFiles = 0
+
+              private val imgExt = setOf("png", "bmp")
+              private val nonAudio = setOf("shp", "png", "jpg", "jpeg", "gif", "webp", "bmp", "json", "txt", "md", "xml", "nomedia",
+                  "yml", "yaml", "html", "htm", "obb", "zip", "log", "ini", "cfg", "dat", "bin", "shp2", "kt", "py", "gradle", "pdf")
+              private val audioExt = setOf("mp3", "wav", "ogg", "oga", "opus", "m4a", "aac", "flac", "mp4", "3gp", "3gpp", "amr", "awb",
+                  "mid", "midi", "mka", "webm", "wma", "ape", "wv", "aiff", "aif", "alac", "caf", "ac3", "m4b", "mp2", "mpga", "spx", "xmf")
+
+              private fun ext(n: String): String = if (n.contains('.')) n.substringAfterLast('.').lowercase() else ""
+              private fun isAudio(n: String, size: Long, anyUnknown: Boolean): Boolean {
+                  val e = ext(n)
+                  if (audioExt.contains(e)) return true
+                  return anyUnknown && size > 20000L && !nonAudio.contains(e)
+              }
+
+              fun scan() {
+                  ships.clear(); tracks.clear(); archives = 0; looseFiles = 0
+                  // 1) built-in assets
+                  val ac = Container("apk")
+                  try {
+                      for (f in act.assets.list("Ships") ?: emptyArray()) {
+                          val p = "Ships/$f"
+                          ac.add(VFile(f, 0L) { try { act.assets.open(p) } catch (_: Throwable) { null } })
+                      }
+                  } catch (_: Throwable) {}
+                  collectShips(ac, false)
+                  try {
+                      for (f in (act.assets.list("Data/Farewell") ?: emptyArray()).sorted()) {
+                          val p = "Data/Farewell/$f"
+                          val vf = VFile(f, 0L) { try { act.assets.open(p) } catch (_: Throwable) { null } }
+                          var sz = 0L
+                          try { act.assets.openFd(p).use { sz = it.length } } catch (_: Throwable) { sz = 1L }
+                          if (ext(f) != "" || sz > 0L) tracks.add(Track(f, ext(f).ifEmpty { "mp3" }, null, vf, sz))
+                      }
+                  } catch (_: Throwable) {}
+
+                  // 2) the OBB folder: loose files and archives (.obb / .zip), any depth, any file names
+                  val loose = Container("obb")
+                  val archiveFiles = ArrayList<File>()
+                  walk(obbDir, 0, loose, archiveFiles)
+                  collectShips(loose, true)
+                  for (af in archiveFiles) {
+                      try {
+                          val zf = ZipFile(af)
+                          val zc = Container(af.name)
+                          val en = zf.entries()
+                          while (en.hasMoreElements()) {
+                              val ze = en.nextElement()
+                              if (ze.isDirectory) continue
+                              val nm = ze.name.substringAfterLast('/')
+                              if (nm.isEmpty() || nm.startsWith(".")) continue
+                              val size = ze.size
+                              zc.add(VFile(nm, size) { try { zf.getInputStream(ze) } catch (_: Throwable) { null } })
+                              if (isAudio(nm, size, true)) tracks.add(Track(af.name + ":" + nm, ext(nm).ifEmpty { "mp3" }, null, VFile(nm, size) { try { zf.getInputStream(ze) } catch (_: Throwable) { null } }, size))
+                          }
+                          archives++
+                          collectShips(zc, true)
+                      } catch (_: Throwable) {}
+                  }
+              }
+
+              private fun walk(dir: File, depth: Int, c: Container, archivesOut: ArrayList<File>) {
+                  val list = (try { dir.listFiles() } catch (_: Throwable) { null }) ?: return
+                  for (f in list.sortedBy { it.name.lowercase() }) {
+                      if (f.isDirectory) { if (depth < 4) walk(f, depth + 1, c, archivesOut); continue }
+                      val n = f.name
+                      if (n.startsWith(".")) continue
+                      val e = ext(n)
+                      if (e == "obb" || e == "zip") { archivesOut.add(f); continue }
+                      looseFiles++
+                      val ff = f
+                      c.add(VFile(n, f.length()) { try { FileInputStream(ff) } catch (_: Throwable) { null } })
+                      if (isAudio(n, f.length(), true)) tracks.add(Track(n, e.ifEmpty { "mp3" }, f, null, f.length()))
+                  }
+              }
+
+              private fun uniqueName(base: String): String {
+                  var nm = base
+                  var i = 2
+                  while (ships.any { it.name == nm }) { nm = "$base ($i)"; i++ }
+                  return nm
+              }
+
+              private fun collectShips(c: Container, saved: Boolean) {
+                  val used = HashSet<String>()
+                  for (f in c.files) {
+                      if (ext(f.name) != "shp" || f.name == "default_ship.shp") continue
+                      try {
+                          val txt = f.open()?.use { it.readBytes().toString(Charsets.UTF_8) } ?: continue
+                          val o = JSONObject(txt)
+                          val si = o.optString("structure_image", "")
+                          if (si.isEmpty()) continue
+                          val st = c.find(si) ?: continue
+                          val ti = o.optString("texture_image", "")
+                          val tx = if (ti.isEmpty()) null else c.find(ti)
+                          used.add(st.name.lowercase()); if (tx != null) used.add(tx.name.lowercase())
+                          ships.add(ShipEntry(uniqueName(o.optString("ship_name", f.name.removeSuffix(".shp"))), saved, st, tx))
+                      } catch (_: Throwable) {}
+                  }
+                  for (f in c.files) {
+                      val e = ext(f.name)
+                      if (!imgExt.contains(e)) continue
+                      val low = f.name.lowercase()
+                      if (used.contains(low) || low.contains("structure") || low.contains("texture")) continue
+                      ships.add(ShipEntry(uniqueName(f.name.substringBeforeLast('.')), saved, f, null))
+                  }
+              }
+
+              fun bitmap(f: VFile, raw: Boolean): Bitmap? {
+                  return try {
+                      val bytes = f.open()?.use { it.readBytes() } ?: return null
+                      val o = BitmapFactory.Options()
+                      o.inScaled = false
+                      if (raw) o.inPremultiplied = false
+                      BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+                  } catch (_: Throwable) { null }
+              }
+
+              fun safeName(n: String): String {
+                  val s = n.trim().replace(Regex("[^A-Za-z0-9 _.-]"), "_").trim('.', ' ')
+                  return if (s.isEmpty()) "My Ship" else s.take(48)
+              }
+
+              /** Writes Floating Sandbox compatible files: Name.shp (json) + Name_structure.png + Name_texture.png into the OBB folder. */
+              fun saveShip(name: String, w: Int, h: Int, structure: IntArray, texture: IntArray): File {
+                  val dir = File(obbDir, "Ships")
+                  dir.mkdirs()
+                  val base = safeName(name)
+                  val sb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  sb.setPixels(structure, 0, w, 0, 0, w, h)
+                  val tb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                  tb.setPixels(texture, 0, w, 0, 0, w, h)
+                  FileOutputStream(File(dir, base + "_structure.png")).use { sb.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                  FileOutputStream(File(dir, base + "_texture.png")).use { tb.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                  val o = JSONObject()
+                  o.put("structure_image", base + "_structure.png")
+                  o.put("texture_image", base + "_texture.png")
+                  o.put("ship_name", name.trim().ifEmpty { base })
+                  val off = JSONObject(); off.put("x", 0.0); off.put("y", 0.0)
+                  o.put("offset", off)
+                  val shp = File(dir, base + ".shp")
+                  shp.writeText(o.toString())
+                  return shp
+              }
+          }
+          EOF
+
+          cat > "$P/java/com/floatingsandbox/mobile/GameView.kt" <<'EOF'
+          package com.floatingsandbox.mobile
+
+          import android.app.AlertDialog
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
+          import android.view.View
+          import kotlin.math.*
+
           class GameView(private val act: MainActivity) : View(act) {
               val sim = Sim()
-              private val mats = HashMap<Int, Mat>()
-              private val ships = ArrayList<ShipEntry>()
-              private var cur = 0
-              private var shipName = ""
+              private val mats = act.mats
+              var shipName = ""
+              private var lastSt: Bitmap? = null
+              private var lastTex: Bitmap? = null
               private var tool = 0
               private var cx = 0f
               private var cy = 10f
               private var scale = 5f
               @Volatile var paused = false
               @Volatile private var running = true
+              @Volatile private var busy = false
               private val dens = resources.displayMetrics.density
               private val skyP = Paint()
               private val seaP = Paint()
               private val seaF = Paint()
               private val sandP = Paint()
               private val shipP = Paint()
+              private val waterP = Paint()
               private val txtP = Paint(Paint.ANTI_ALIAS_FLAG)
               private val btnP = Paint()
               private val fxP = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val dropP = Paint(Paint.ANTI_ALIAS_FLAG)
               private val path = Path()
               private val cloudR = RectF()
               private val deepP = Paint()
@@ -792,15 +1037,23 @@ jobs:
               private val booms = ArrayList<FloatArray>()
               private var lastBreaks = 0
               private var lastSnd = 0L
-              private val labels = arrayOf("Grab", "Smash", "Bomb", "Ships", "Reset")
+              private val labels = arrayOf("Grab", "Smash", "Bomb", "Ships", "Build", "Menu")
               private var uiTouch = false
               private var twoFinger = false
               private var skip = false
               private var lfx = 0f
               private var lfy = 0f
-              private var tx = 0f
-              private var ty = 0f
-              private var touching = false
+              private val rnd = java.util.Random(5)
+
+              // spray droplets from breaches
+              private val DMAX = 420
+              private val dpx = FloatArray(DMAX); private val dpy = FloatArray(DMAX)
+              private val dvx = FloatArray(DMAX); private val dvy = FloatArray(DMAX)
+              private val dlife = FloatArray(DMAX)
+              private var dcount = 0
+              private val dpts = FloatArray(DMAX * 2)
+              private var lastNs = System.nanoTime()
+
               private val scaleDet = ScaleGestureDetector(act, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                   override fun onScale(det: ScaleGestureDetector): Boolean {
                       scale = (scale * det.scaleFactor).coerceIn(0.8f, 25f)
@@ -815,12 +1068,10 @@ jobs:
                       idxPat[q * 6 + 3] = (b + 1).toShort(); idxPat[q * 6 + 4] = (b + 3).toShort(); idxPat[q * 6 + 5] = (b + 2).toShort()
                   }
                   deepP.shader = LinearGradient(0f, 0f, 0f, sim.floorY, 0x00001A44, 0xE0000A1C.toInt(), Shader.TileMode.CLAMP)
-                  loadMaterials()
-                  loadShips()
+                  dropP.color = 0xE6CFE9FF.toInt()
+                  dropP.strokeCap = Paint.Cap.ROUND
+                  dropP.strokeWidth = 1.3f
                   loadScenery()
-                  var start = 0
-                  for (i in ships.indices) if (ships[i].name.contains("Titanic")) { start = i; break }
-                  loadShip(start)
                   Thread {
                       while (running) {
                           val t0 = System.nanoTime()
@@ -828,9 +1079,7 @@ jobs:
                               if (!paused && !sim.loading) sim.step(1f / 60f)
                           } catch (e: Throwable) {
                               act.report(e)
-                              try { Thread.sleep(400) } catch (_: Throwable) {}
-                              act.runOnUiThread { try { loadShip(cur) } catch (_: Throwable) {} }
-                              try { Thread.sleep(400) } catch (_: Throwable) {}
+                              try { Thread.sleep(500) } catch (_: Throwable) {}
                           }
                           val ms = (System.nanoTime() - t0) / 1000000L
                           sim.tune(ms)
@@ -841,53 +1090,17 @@ jobs:
 
               fun stop() { running = false }
 
-              private fun bmp(path: String, raw: Boolean): Bitmap? = try {
+              private fun bmp(path: String): Bitmap? = try {
                   val o = BitmapFactory.Options()
                   o.inScaled = false
-                  if (raw) o.inPremultiplied = false
                   act.assets.open(path).use { BitmapFactory.decodeStream(it, null, o) }
               } catch (e: Throwable) { null }
 
-              private fun loadMaterials() {
-                  val arr = JSONArray(act.assets.open("Data/materials.json").bufferedReader().readText())
-                  for (i in 0 until arr.length()) {
-                      val o = arr.getJSONObject(i)
-                      val sc = o.optString("structural_colour", "")
-                      if (sc.isEmpty()) continue
-                      val name = o.optString("name", "")
-                      val hull = o.optBoolean("is_hull", false)
-                      val rc = Color.parseColor(o.optString("render_colour", sc))
-                      val b = if (hull) 3f else if (name.contains("wood", true)) 1.6f else 0.85f
-                      mats[Color.parseColor(sc) and 0xFFFFFF] = Mat(name, o.optDouble("strength", 0.05).toFloat(), hull, rc and 0xFFFFFF, b)
-                  }
-              }
-
-              private fun loadShips() {
-                  val files = (act.assets.list("Ships") ?: emptyArray()).sorted()
-                  for (f in files) {
-                      if (f.endsWith(".shp") && f != "default_ship.shp") {
-                          try {
-                              val o = JSONObject(act.assets.open("Ships/$f").bufferedReader().readText())
-                              val off = o.optJSONObject("offset")
-                              val tex = o.optString("texture_image", "")
-                              ships.add(ShipEntry(
-                                  o.optString("ship_name", f.removeSuffix(".shp")), o.getString("structure_image"),
-                                  if (tex.isEmpty()) null else tex,
-                                  off?.optDouble("x", 0.0)?.toFloat() ?: 0f, off?.optDouble("y", 0.0)?.toFloat() ?: 0f))
-                          } catch (_: Exception) {}
-                      }
-                  }
-                  for (f in files) {
-                      if (f.endsWith(".png") && !f.contains("structure") && !f.contains("texture"))
-                          ships.add(ShipEntry(f.removeSuffix(".png"), f, null, 0f, 0f))
-                  }
-              }
-
               private fun loadScenery() {
                   for (f in (act.assets.list("Data/Textures") ?: emptyArray()).sorted()) {
-                      if (f.startsWith("cloud_") && clouds.size < 4) bmp("Data/Textures/$f", false)?.let { clouds.add(it) }
+                      if (f.startsWith("cloud_") && clouds.size < 4) bmp("Data/Textures/$f")?.let { clouds.add(it) }
                   }
-                  val wb = bmp("Data/Textures/water_1.jpg", false)
+                  val wb = bmp("Data/Textures/water_1.jpg")
                   if (wb != null) {
                       val sh = BitmapShader(wb, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
                       val m = Matrix(); m.setScale(0.3f, -0.3f); sh.setLocalMatrix(m)
@@ -895,7 +1108,7 @@ jobs:
                   } else seaP.color = 0xFF1E6FB4.toInt()
                   seaP.alpha = 225
                   seaF.color = 0x401E78C8
-                  val sb = bmp("Data/Textures/sand_1.jpg", false)
+                  val sb = bmp("Data/Textures/sand_1.jpg")
                   if (sb != null) {
                       val sh = BitmapShader(sb, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
                       val m = Matrix(); m.setScale(0.25f, -0.25f); sh.setLocalMatrix(m)
@@ -906,22 +1119,51 @@ jobs:
                   txtP.textAlign = Paint.Align.CENTER
               }
 
-              private fun loadShip(i: Int) {
-                  if (ships.isEmpty()) return
-                  cur = i
+              /** Loads a ship file entry (decoding happens off the UI thread). */
+              fun loadEntry(e: ShipEntry) {
+                  if (busy) { act.toast("Still loading the previous ship..."); return }
+                  busy = true
                   act.stopFarewell(); wasSinking = false; follow = true
-                  val e = ships[i]
-                  try {
-                      val st = bmp("Ships/" + e.structure, true)
-                      if (st == null) { act.toast("Could not load " + e.name); return }
-                      val tex = try { e.texture?.let { bmp("Ships/$it", false) } } catch (_: Throwable) { null }
-                      sim.loading = true
-                      try { sim.load(st, tex, mats) } finally { sim.loading = false }
-                      shipName = e.name
-                      fitCamera()
-                  } catch (t: Throwable) {
-                      act.report(t)
-                  }
+                  Thread {
+                      try {
+                          val st = act.store.bitmap(e.st, true)
+                          if (st == null) {
+                              act.toast("Could not read the ship image of " + e.name)
+                          } else {
+                              val tex = try { e.tex?.let { act.store.bitmap(it, false) } } catch (_: Throwable) { null }
+                              doLoad(e.name, st, tex)
+                          }
+                      } catch (t: Throwable) {
+                          act.toast("Could not load " + e.name + ": " + (t.message ?: t.javaClass.simpleName))
+                      } finally { busy = false }
+                  }.start()
+              }
+
+              fun loadBitmaps(name: String, st: Bitmap, tex: Bitmap?) {
+                  if (busy) { act.toast("Still loading..."); return }
+                  busy = true
+                  act.stopFarewell(); wasSinking = false; follow = true
+                  Thread {
+                      try { doLoad(name, st, tex) }
+                      catch (t: Throwable) { act.toast("Could not load " + name + ": " + (t.message ?: t.javaClass.simpleName)) }
+                      finally { busy = false }
+                  }.start()
+              }
+
+              private fun doLoad(name: String, st: Bitmap, tex: Bitmap?) {
+                  val prefs = act.getSharedPreferences("fs", 0)
+                  // if the app dies while this ship loads, the next start skips it
+                  prefs.edit().putString("loading", name).commit()
+                  sim.load(st, tex, mats)
+                  lastSt = st; lastTex = tex
+                  shipName = name
+                  prefs.edit().putString("loading", "").commit()
+                  post { fitCamera() }
+              }
+
+              fun resetShip() {
+                  val s = lastSt
+                  if (s != null) loadBitmaps(shipName, s, lastTex)
               }
 
               private fun fitCamera() {
@@ -939,11 +1181,50 @@ jobs:
 
               private fun barH() = 56f * dens
 
+              private fun updateDrops(dt: Float) {
+                  // advance
+                  var i = 0
+                  while (i < dcount) {
+                      dlife[i] -= dt
+                      if (dlife[i] <= 0f) {
+                          val l = dcount - 1
+                          dpx[i] = dpx[l]; dpy[i] = dpy[l]; dvx[i] = dvx[l]; dvy[i] = dvy[l]; dlife[i] = dlife[l]
+                          dcount--
+                          continue
+                      }
+                      dvy[i] -= 75f * dt
+                      dpx[i] += dvx[i] * dt
+                      dpy[i] += dvy[i] * dt
+                      i++
+                  }
+                  // spawn from breaches below the sea surface
+                  val ln = sim.leakN
+                  val shipX = sim.cenX
+                  for (k in 0 until ln) {
+                      if (dcount >= DMAX) break
+                      val depth = sim.leakD[k]
+                      val chance = (0.25f + 0.04f * depth).coerceAtMost(0.8f)
+                      if (rnd.nextFloat() > chance * dt * 60f * 0.5f) continue
+                      val d = dcount
+                      dpx[d] = sim.leakX[k] + (rnd.nextFloat() - 0.5f) * 0.8f
+                      dpy[d] = sim.leakY[k]
+                      val dir = if (sim.leakX[k] < shipX) 1f else -1f
+                      dvx[d] = dir * (6f + rnd.nextFloat() * 16f)
+                      dvy[d] = 4f + rnd.nextFloat() * 14f
+                      dlife[d] = 0.45f + rnd.nextFloat() * 0.5f
+                      dcount++
+                  }
+              }
+
               override fun onDraw(c: Canvas) {
                   val w = width.toFloat(); val h = height.toFloat()
+                  val nowNs = System.nanoTime()
+                  val dtf = ((nowNs - lastNs) / 1e9f).coerceIn(0f, 0.05f)
+                  lastNs = nowNs
+                  if (!paused) { try { updateDrops(dtf) } catch (_: Throwable) { dcount = 0 } }
                   if (follow && !paused) cy += (min(baseCy, sim.cenY + sim.wh * 0.1f) - cy) * 0.04f
                   val sk = sim.sinking
-                  if (sk && !wasSinking) act.startFarewell()
+                  if (sk && !wasSinking) act.startFarewell(false)
                   wasSinking = sk
                   c.drawRect(0f, 0f, w, h, skyP)
                   for ((i, b) in clouds.withIndex()) {
@@ -961,13 +1242,14 @@ jobs:
                   path.reset()
                   path.moveTo(x0, sim.floorY)
                   var x = x0
-                  while (x <= x1) { path.lineTo(x, sim.surf(x)); x += 6f }
+                  var guard = 0
+                  while (x <= x1 && guard < 4000) { path.lineTo(x, sim.surf(x)); x += 6f; guard++ }
                   path.lineTo(x1, sim.surf(x1))
                   path.lineTo(x1, sim.floorY)
                   path.close()
                   c.drawPath(path, seaP)
                   c.drawRect(x0, sim.floorY - 400f, x1, sim.floorY, sandP)
-                  try { sim.prepare() } catch (e: Throwable) { sim.quads = 0; act.report(e) }
+                  try { sim.prepare() } catch (e: Throwable) { sim.quads = 0; sim.wquads = 0; act.report(e) }
                   var qs = 0
                   val qt = sim.quads
                   while (qs < qt) {
@@ -975,8 +1257,21 @@ jobs:
                       try { c.drawVertices(Canvas.VertexMode.TRIANGLES, cnt * 4 * 2, sim.rv, qs * 8, null, 0, sim.rc, qs * 4, idxPat, 0, cnt * 6, shipP) } catch (e: Throwable) { act.report(e); break }
                       qs += cnt
                   }
+                  // water inside the ship
+                  var ws = 0
+                  val wt = sim.wquads
+                  while (ws < wt) {
+                      val cnt = min(8000, wt - ws)
+                      try { c.drawVertices(Canvas.VertexMode.TRIANGLES, cnt * 4 * 2, sim.wv, ws * 8, null, 0, sim.wc, ws * 4, idxPat, 0, cnt * 6, waterP) } catch (e: Throwable) { break }
+                      ws += cnt
+                  }
                   c.drawPath(path, seaF)
                   c.drawPath(path, deepP)
+                  // spray / water jets pouring in
+                  if (dcount > 0) {
+                      for (i in 0 until dcount) { dpts[i * 2] = dpx[i]; dpts[i * 2 + 1] = dpy[i] }
+                      try { c.drawPoints(dpts, 0, dcount * 2, dropP) } catch (_: Throwable) {}
+                  }
                   val now = System.nanoTime() / 1e9f
                   val bi = booms.iterator()
                   while (bi.hasNext()) {
@@ -1002,18 +1297,23 @@ jobs:
                       c.drawText(labels[i], i * bw + bw / 2f, h - bh / 2f + txtP.textSize / 3f, txtP)
                   }
                   txtP.textAlign = Paint.Align.LEFT
-                  c.drawText(shipName + "   (pinch = zoom, two fingers = move view)", 12f * dens, 22f * dens, txtP)
+                  val ff = (sim.floodFrac * 100f).toInt()
+                  c.drawText(shipName + "   flooded " + ff + "%", 12f * dens, 22f * dens, txtP)
                   txtP.textAlign = Paint.Align.CENTER
+                  if (busy || sim.loading) c.drawText("Loading ship...", w / 2f, h / 2f, txtP)
                   postInvalidateOnAnimation()
               }
 
               private fun wx(sx: Float) = (sx - width / 2f) / scale + cx
               private fun wy(sy: Float) = (height / 2f - sy) / scale + cy
 
-              private fun showShips() {
+              fun showShips() {
                   act.runOnUiThread {
-                      AlertDialog.Builder(act).setTitle("Choose a ship")
-                          .setItems(ships.map { it.name }.toTypedArray()) { _, which -> loadShip(which) }.show()
+                      val list = act.store.ships
+                      if (list.isEmpty()) { act.toast("No ships found"); return@runOnUiThread }
+                      val names = Array(list.size) { i -> (if (list[i].saved) "* " else "") + list[i].name }
+                      AlertDialog.Builder(act).setTitle("Choose a ship  (* = from OBB / saved)")
+                          .setItems(names) { _, which -> loadEntry(list[which]) }.show()
                   }
               }
 
@@ -1028,14 +1328,12 @@ jobs:
                       if (twoFinger && !skip) { cx -= (fx - lfx) / scale; cy += (fy - lfy) / scale; follow = false }
                       skip = act2 == MotionEvent.ACTION_POINTER_DOWN || act2 == MotionEvent.ACTION_POINTER_UP
                       lfx = fx; lfy = fy; twoFinger = true
-                      sim.release(); touching = false
+                      sim.release()
                       return true
                   }
                   if (act2 == MotionEvent.ACTION_UP || act2 == MotionEvent.ACTION_CANCEL) {
-                      val was = twoFinger
-                      twoFinger = false; skip = false; uiTouch = false; touching = false
+                      twoFinger = false; skip = false; uiTouch = false
                       sim.release()
-                      if (was) return true
                       return true
                   }
                   if (twoFinger) return true
@@ -1044,14 +1342,18 @@ jobs:
                       if (sy > height - barH()) {
                           uiTouch = true
                           val i = (sx / (width / labels.size.toFloat())).toInt().coerceIn(0, labels.size - 1)
-                          when (i) { 0, 1, 2 -> tool = i; 3 -> showShips(); 4 -> loadShip(cur) }
+                          when (i) {
+                              0, 1, 2 -> tool = i
+                              3 -> showShips()
+                              4 -> act.openBuilder(null)
+                              5 -> act.showMenu()
+                          }
                           return true
                       }
                       uiTouch = false
                   }
                   if (uiTouch) return true
                   val x = wx(sx); val y = wy(sy)
-                  tx = x; ty = y; touching = true
                   if (act2 == MotionEvent.ACTION_DOWN) {
                       when (tool) {
                           0 -> sim.post { sim.grab(x, y, 14f) }
@@ -1073,6 +1375,955 @@ jobs:
           }
           EOF
 
+          cat > "$P/java/com/floatingsandbox/mobile/BuilderView.kt" <<'EOF'
+          package com.floatingsandbox.mobile
+
+          import android.app.AlertDialog
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.ScaleGestureDetector
+          import android.view.View
+          import android.widget.EditText
+          import kotlin.math.*
+
+          /** Touch ship builder: paint materials on a grid, test the ship in the sandbox and save it in Floating Sandbox format. */
+          class BuilderView(private val act: MainActivity, startW: Int, startH: Int) : View(act) {
+              private var gw = startW
+              private var gh = startH
+              private var cells = IntArray(gw * gh)
+              private var pixels = IntArray(gw * gh)
+              private var bmp: Bitmap = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
+              private val pal: List<Mat> = act.matList
+              private var sel = 0
+              private var tool = 0
+              private var brush = 1
+              private var zoom = 4f
+              private var offX = 0f
+              private var offY = 0f
+              private var palScroll = 0f
+              private val undo = ArrayList<IntArray>()
+              private val redo = ArrayList<IntArray>()
+              private var modified = false
+              private var shipTitle = "My Ship"
+              private val dens = resources.displayMetrics.density
+              private val p = Paint()
+              private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val bmpP = Paint()
+              private val dst = RectF()
+              private val tools = arrayOf("Pen", "Line", "Box", "Fill", "Pick", "Erase", "Brush 1")
+              private val tools2 = arrayOf("Undo", "Redo", "Material", "Test", "Save", "Open", "Exit")
+              private var strokeStartX = 0; private var strokeStartY = 0
+              private var curX = 0; private var curY = 0
+              private var drawing = false
+              private var lastCx = -1; private var lastCy = -1
+              private var twoFinger = false
+              private var skip = false
+              private var lfx = 0f; private var lfy = 0f
+              private var palDrag = false
+              private var palMoved = false
+              private var palDownX = 0f
+              private var uiTouch = false
+              private val colorIndex = HashMap<Int, Int>()
+
+              private val scaleDet = ScaleGestureDetector(act, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                  override fun onScale(det: ScaleGestureDetector): Boolean {
+                      val old = zoom
+                      zoom = (zoom * det.scaleFactor).coerceIn(1.5f, 40f)
+                      // keep the pinch focus fixed
+                      offX = det.focusX - (det.focusX - offX) * zoom / old
+                      offY = det.focusY - (det.focusY - offY) * zoom / old
+                      return true
+                  }
+              })
+
+              init {
+                  bmpP.isFilterBitmap = false
+                  tp.textAlign = Paint.Align.CENTER
+                  tp.textSize = 12f * dens
+                  tp.color = Color.WHITE
+                  for (i in pal.indices) colorIndex[pal[i].sc and 0xFFFFFF] = i
+                  rebuildBitmap()
+                  post { fitView() }
+              }
+
+              private fun topH() = 48f * dens
+              private fun rowH() = 44f * dens
+              private fun botH() = rowH() * 2
+
+              private fun fitView() {
+                  val aw = width.toFloat(); val ah = height - topH() - botH()
+                  if (aw <= 0f || ah <= 0f) return
+                  zoom = min(aw / gw, ah / gh) * 0.95f
+                  offX = (aw - gw * zoom) / 2f
+                  offY = topH() + (ah - gh * zoom) / 2f
+                  invalidate()
+              }
+
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { super.onSizeChanged(w, h, ow, oh); fitView() }
+
+              private fun rebuildBitmap() {
+                  if (bmp.width != gw || bmp.height != gh) bmp = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
+                  if (pixels.size != gw * gh) pixels = IntArray(gw * gh)
+                  for (i in 0 until gw * gh) pixels[i] = cellColor(i)
+                  bmp.setPixels(pixels, 0, gw, 0, 0, gw, gh)
+              }
+
+              private fun cellColor(i: Int): Int {
+                  val v = cells[i]
+                  if (v == 0) {
+                      val x = i % gw; val y = i / gw
+                      return if (((x / 8) + (y / 8)) % 2 == 0) 0xFF2A3A4C.toInt() else 0xFF243344.toInt()
+                  }
+                  return 0xFF000000.toInt() or (pal[v - 1].color and 0xFFFFFF)
+              }
+
+              private fun setCell(x: Int, y: Int, v: Int) {
+                  if (x < 0 || y < 0 || x >= gw || y >= gh) return
+                  val i = y * gw + x
+                  if (cells[i] == v) return
+                  cells[i] = v
+                  val c = cellColor(i)
+                  pixels[i] = c
+                  bmp.setPixel(x, y, c)
+              }
+
+              private fun paint(x: Int, y: Int, v: Int) {
+                  val r = brush - 1
+                  for (dy in -r / 2..(r - r / 2)) for (dx in -r / 2..(r - r / 2)) setCell(x + dx, y + dy, v)
+                  if (brush == 1) setCell(x, y, v)
+              }
+
+              private fun pushUndo() {
+                  undo.add(cells.copyOf())
+                  if (undo.size > 40) undo.removeAt(0)
+                  redo.clear()
+                  modified = true
+              }
+
+              private fun doUndo() {
+                  if (undo.isEmpty()) return
+                  redo.add(cells.copyOf())
+                  cells = undo.removeAt(undo.size - 1)
+                  rebuildBitmap(); invalidate()
+              }
+
+              private fun doRedo() {
+                  if (redo.isEmpty()) return
+                  undo.add(cells.copyOf())
+                  cells = redo.removeAt(redo.size - 1)
+                  rebuildBitmap(); invalidate()
+              }
+
+              private fun lineCells(x0: Int, y0: Int, x1: Int, y1: Int, v: Int) {
+                  var x = x0; var y = y0
+                  val dx = abs(x1 - x0); val dy = -abs(y1 - y0)
+                  val sx = if (x0 < x1) 1 else -1
+                  val sy = if (y0 < y1) 1 else -1
+                  var err = dx + dy
+                  var guard = 0
+                  while (guard < 100000) {
+                      paint(x, y, v)
+                      if (x == x1 && y == y1) break
+                      val e2 = 2 * err
+                      if (e2 >= dy) { err += dy; x += sx }
+                      if (e2 <= dx) { err += dx; y += sy }
+                      guard++
+                  }
+              }
+
+              private fun boxCells(x0: Int, y0: Int, x1: Int, y1: Int, v: Int) {
+                  for (y in min(y0, y1)..max(y0, y1)) for (x in min(x0, x1)..max(x0, x1)) setCell(x, y, v)
+              }
+
+              private fun fill(x: Int, y: Int, v: Int) {
+                  if (x < 0 || y < 0 || x >= gw || y >= gh) return
+                  val target = cells[y * gw + x]
+                  if (target == v) return
+                  val stack = IntArray(gw * gh)
+                  var sp = 0
+                  stack[sp++] = y * gw + x
+                  while (sp > 0) {
+                      val i = stack[--sp]
+                      if (cells[i] != target) continue
+                      val cx = i % gw; val cy = i / gw
+                      setCell(cx, cy, v)
+                      if (cx > 0 && cells[i - 1] == target) stack[sp++] = i - 1
+                      if (cx < gw - 1 && cells[i + 1] == target) stack[sp++] = i + 1
+                      if (cy > 0 && cells[i - gw] == target) stack[sp++] = i - gw
+                      if (cy < gh - 1 && cells[i + gw] == target) stack[sp++] = i + gw
+                      if (sp > stack.size - 4) break
+                  }
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val w = width.toFloat(); val h = height.toFloat()
+                  c.drawColor(0xFF10202E.toInt())
+                  dst.set(offX, offY, offX + gw * zoom, offY + gh * zoom)
+                  c.drawBitmap(bmp, null, dst, bmpP)
+                  // grid
+                  if (zoom >= 7f) {
+                      p.color = 0x22FFFFFF
+                      p.strokeWidth = 1f
+                      val x0 = max(0, floor((0f - offX) / zoom).toInt()); val x1 = min(gw, ceil((w - offX) / zoom).toInt())
+                      val y0 = max(0, floor((topH() - offY) / zoom).toInt()); val y1 = min(gh, ceil((h - botH() - offY) / zoom).toInt())
+                      for (x in x0..x1) c.drawLine(offX + x * zoom, offY + y0 * zoom, offX + x * zoom, offY + y1 * zoom, p)
+                      for (y in y0..y1) c.drawLine(offX + x0 * zoom, offY + y * zoom, offX + x1 * zoom, offY + y * zoom, p)
+                  }
+                  p.style = Paint.Style.STROKE
+                  p.color = 0xFF55AADD.toInt()
+                  p.strokeWidth = 2f
+                  c.drawRect(dst, p)
+                  p.style = Paint.Style.FILL
+                  // preview of line / box
+                  if (drawing && (tool == 1 || tool == 2)) {
+                      p.color = 0x66FFFFFF
+                      if (tool == 2) {
+                          val a = min(strokeStartX, curX); val b = min(strokeStartY, curY)
+                          val a2 = max(strokeStartX, curX); val b2 = max(strokeStartY, curY)
+                          c.drawRect(offX + a * zoom, offY + b * zoom, offX + (a2 + 1) * zoom, offY + (b2 + 1) * zoom, p)
+                      } else {
+                          var x = strokeStartX; var y = strokeStartY
+                          val dx = abs(curX - x); val dy = -abs(curY - y)
+                          val sx = if (x < curX) 1 else -1
+                          val sy = if (y < curY) 1 else -1
+                          var err = dx + dy
+                          var guard = 0
+                          while (guard < 5000) {
+                              c.drawRect(offX + x * zoom, offY + y * zoom, offX + (x + 1) * zoom, offY + (y + 1) * zoom, p)
+                              if (x == curX && y == curY) break
+                              val e2 = 2 * err
+                              if (e2 >= dy) { err += dy; x += sx }
+                              if (e2 <= dx) { err += dx; y += sy }
+                              guard++
+                          }
+                      }
+                  }
+                  // palette strip
+                  p.color = 0xEE000000.toInt()
+                  c.drawRect(0f, 0f, w, topH(), p)
+                  val sw = 38f * dens
+                  for (i in pal.indices) {
+                      val x = 6f * dens + i * (sw + 4f * dens) - palScroll
+                      if (x + sw < 0f || x > w) continue
+                      p.color = 0xFF000000.toInt() or (pal[i].color and 0xFFFFFF)
+                      c.drawRect(x, 5f * dens, x + sw, topH() - 5f * dens, p)
+                      if (pal[i].hull) { p.color = 0xFFFFFFFF.toInt(); c.drawRect(x + 2f * dens, 7f * dens, x + 8f * dens, 13f * dens, p) }
+                      if (i == sel) {
+                          p.style = Paint.Style.STROKE; p.strokeWidth = 3f * dens; p.color = 0xFFFFFFFF.toInt()
+                          c.drawRect(x, 5f * dens, x + sw, topH() - 5f * dens, p)
+                          p.style = Paint.Style.FILL
+                      }
+                  }
+                  // bottom bars
+                  val rh = rowH()
+                  val bw = w / 7f
+                  for (row in 0..1) {
+                      val y0 = h - botH() + row * rh
+                      p.color = 0xEE000000.toInt()
+                      c.drawRect(0f, y0, w, y0 + rh, p)
+                      for (i in 0 until 7) {
+                          val label = if (row == 0) (if (i == 6) "Brush " + brush else tools[i]) else tools2[i]
+                          val active = row == 0 && i == tool
+                          if (active) { p.color = 0xFF2E7DD1.toInt(); c.drawRect(i * bw + 3f, y0 + 3f, (i + 1) * bw - 3f, y0 + rh - 3f, p) }
+                          c.drawText(label, i * bw + bw / 2f, y0 + rh / 2f + tp.textSize / 3f, tp)
+                      }
+                  }
+                  // selected material name
+                  tp.textAlign = Paint.Align.LEFT
+                  c.drawText(pal[sel].name + (if (pal[sel].hull) " (hull)" else "") + "   " + gw + "x" + gh, 8f * dens, topH() + 16f * dens, tp)
+                  tp.textAlign = Paint.Align.CENTER
+              }
+
+              private fun cellX(sx: Float) = floor((sx - offX) / zoom).toInt()
+              private fun cellY(sy: Float) = floor((sy - offY) / zoom).toInt()
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  scaleDet.onTouchEvent(e)
+                  val pc = e.pointerCount
+                  val a = e.actionMasked
+                  if (pc >= 2 || scaleDet.isInProgress) {
+                      if (drawing) { drawing = false; if (tool == 0 || tool == 5) {} }
+                      var fx = 0f; var fy = 0f
+                      for (i in 0 until pc) { fx += e.getX(i); fy += e.getY(i) }
+                      fx /= pc; fy /= pc
+                      if (twoFinger && !skip) { offX += fx - lfx; offY += fy - lfy }
+                      skip = a == MotionEvent.ACTION_POINTER_DOWN || a == MotionEvent.ACTION_POINTER_UP
+                      lfx = fx; lfy = fy; twoFinger = true
+                      invalidate()
+                      return true
+                  }
+                  if (twoFinger) {
+                      if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) { twoFinger = false; skip = false }
+                      return true
+                  }
+                  val sx = e.x; val sy = e.y
+                  if (a == MotionEvent.ACTION_DOWN) {
+                      uiTouch = false; palDrag = false
+                      if (sy < topH()) { palDrag = true; palMoved = false; palDownX = sx; lfx = sx; return true }
+                      if (sy > height - botH()) { uiTouch = true; buttonTap(sx, sy); return true }
+                  }
+                  if (palDrag) {
+                      if (a == MotionEvent.ACTION_MOVE) {
+                          if (abs(sx - palDownX) > 10f * dens) palMoved = true
+                          if (palMoved) {
+                              val total = pal.size * (38f * dens + 4f * dens) + 12f * dens
+                              palScroll = (palScroll - (sx - lfx)).coerceIn(0f, max(0f, total - width))
+                          }
+                          lfx = sx
+                          invalidate()
+                      } else if (a == MotionEvent.ACTION_UP) {
+                          if (!palMoved) {
+                              val idx = floor((sx + palScroll - 6f * dens) / (42f * dens)).toInt()
+                              if (idx in pal.indices) { sel = idx; if (tool == 5) tool = 0 }
+                          }
+                          palDrag = false
+                          invalidate()
+                      }
+                      return true
+                  }
+                  if (uiTouch) return true
+                  val x = cellX(sx); val y = cellY(sy)
+                  val v = if (tool == 5) 0 else sel + 1
+                  when (a) {
+                      MotionEvent.ACTION_DOWN -> {
+                          when (tool) {
+                              0, 5 -> { pushUndo(); paint(x, y, v); lastCx = x; lastCy = y; drawing = true }
+                              1, 2 -> { strokeStartX = x; strokeStartY = y; curX = x; curY = y; drawing = true }
+                              3 -> { pushUndo(); fill(x, y, sel + 1) }
+                              4 -> {
+                                  if (x in 0 until gw && y in 0 until gh) {
+                                      val cv = cells[y * gw + x]
+                                      if (cv > 0) { sel = cv - 1; tool = 0 }
+                                  }
+                              }
+                          }
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          if (drawing) {
+                              when (tool) {
+                                  0, 5 -> { lineCells(lastCx, lastCy, x, y, v); lastCx = x; lastCy = y }
+                                  1, 2 -> { curX = x; curY = y }
+                              }
+                          }
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          if (drawing) {
+                              curX = x; curY = y
+                              if (tool == 1) { pushUndo(); lineCells(strokeStartX, strokeStartY, x, y, sel + 1) }
+                              if (tool == 2) { pushUndo(); boxCells(strokeStartX, strokeStartY, x, y, sel + 1) }
+                          }
+                          drawing = false
+                      }
+                      MotionEvent.ACTION_CANCEL -> drawing = false
+                  }
+                  invalidate()
+                  return true
+              }
+
+              private fun buttonTap(sx: Float, sy: Float) {
+                  val i = (sx / (width / 7f)).toInt().coerceIn(0, 6)
+                  val row = if (sy < height - rowH()) 0 else 1
+                  if (row == 0) {
+                      if (i == 6) {
+                          brush = if (brush >= 4) 1 else brush + 1
+                      } else {
+                          tool = i
+                      }
+                  } else {
+                      when (i) {
+                          0 -> doUndo()
+                          1 -> doRedo()
+                          2 -> chooseMaterial()
+                          3 -> testShip()
+                          4 -> saveDialog()
+                          5 -> openDialog()
+                          6 -> exitDialog()
+                      }
+                  }
+                  invalidate()
+              }
+
+              private fun chooseMaterial() {
+                  val names = Array(pal.size) { i -> pal[i].name + (if (pal[i].hull) "  (hull)" else "") }
+                  AlertDialog.Builder(act).setTitle("Material").setItems(names) { _, which -> sel = which; if (tool == 5) tool = 0; invalidate() }.show()
+              }
+
+              private fun bounds(): IntArray? {
+                  var x0 = gw; var y0 = gh; var x1 = -1; var y1 = -1
+                  for (y in 0 until gh) for (x in 0 until gw) if (cells[y * gw + x] != 0) {
+                      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y
+                  }
+                  if (x1 < 0) return null
+                  return intArrayOf(x0, y0, x1, y1)
+              }
+
+              private fun texColor(x: Int, y: Int): Int {
+                  val v = cells[y * gw + x]
+                  if (v == 0) return 0
+                  val m = pal[v - 1]
+                  var r = (m.color shr 16) and 255; var g = (m.color shr 8) and 255; var b = m.color and 255
+                  val up = if (y > 0) cells[(y - 1) * gw + x] else 0
+                  val dn = if (y < gh - 1) cells[(y + 1) * gw + x] else 0
+                  var d = ((x * 31 + y * 17) % 7 - 3) * 2
+                  if (up == 0) d += 28
+                  if (dn == 0) d -= 22
+                  r = (r + d).coerceIn(0, 255); g = (g + d).coerceIn(0, 255); b = (b + d).coerceIn(0, 255)
+                  return (255 shl 24) or (r shl 16) or (g shl 8) or b
+              }
+
+              /** returns width, height, structure pixels, texture pixels (cropped to the ship) or null when empty */
+              private fun exportPixels(): Triple<IntArray, IntArray, IntArray>? {
+                  val bd = bounds() ?: return null
+                  val mx = max(0, bd[0] - 1); val my = max(0, bd[1] - 1)
+                  val mx1 = min(gw - 1, bd[2] + 1); val my1 = min(gh - 1, bd[3] + 1)
+                  val w = mx1 - mx + 1; val h = my1 - my + 1
+                  val st = IntArray(w * h); val tx = IntArray(w * h)
+                  for (y in 0 until h) for (x in 0 until w) {
+                      val gx = mx + x; val gy = my + y
+                      val v = cells[gy * gw + gx]
+                      if (v == 0) { st[y * w + x] = 0xFFFFFFFF.toInt(); tx[y * w + x] = 0 }
+                      else { st[y * w + x] = 0xFF000000.toInt() or (pal[v - 1].sc and 0xFFFFFF); tx[y * w + x] = texColor(gx, gy) }
+                  }
+                  return Triple(intArrayOf(w, h), st, tx)
+              }
+
+              private fun testShip() {
+                  val ex = exportPixels()
+                  if (ex == null) { act.toast("Draw something first"); return }
+                  val w = ex.first[0]; val h = ex.first[1]
+                  val sb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); sb.setPixels(ex.second, 0, w, 0, 0, w, h)
+                  val tb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); tb.setPixels(ex.third, 0, w, 0, 0, w, h)
+                  act.testShip(shipTitle, sb, tb)
+              }
+
+              private fun saveDialog() {
+                  val ex = exportPixels()
+                  if (ex == null) { act.toast("Draw something first"); return }
+                  val input = EditText(act)
+                  input.setText(shipTitle)
+                  AlertDialog.Builder(act).setTitle("Save ship as").setView(input)
+                      .setPositiveButton("Save") { _, _ ->
+                          val name = input.text.toString().trim().ifEmpty { "My Ship" }
+                          try {
+                              val w = ex.first[0]; val h = ex.first[1]
+                              val f = act.store.saveShip(name, w, h, ex.second, ex.third)
+                              shipTitle = name
+                              modified = false
+                              act.store.scan()
+                              act.toast("Saved: " + f.absolutePath)
+                          } catch (t: Throwable) {
+                              act.toast("Could not save: " + (t.message ?: t.javaClass.simpleName))
+                          }
+                      }.setNegativeButton("Cancel", null).show()
+              }
+
+              private fun newBlank(w: Int, h: Int) {
+                  gw = w; gh = h
+                  cells = IntArray(gw * gh)
+                  undo.clear(); redo.clear()
+                  modified = false
+                  shipTitle = "My Ship"
+                  rebuildBitmap()
+                  fitView()
+              }
+
+              private fun openDialog() {
+                  val ships = act.store.ships
+                  val names = ArrayList<String>()
+                  names.add("New blank - small (150 x 60)")
+                  names.add("New blank - medium (250 x 90)")
+                  names.add("New blank - large (350 x 120)")
+                  names.add("New blank - extra large (450 x 150)")
+                  for (s in ships) names.add("Edit: " + (if (s.saved) "* " else "") + s.name)
+                  AlertDialog.Builder(act).setTitle("Open").setItems(names.toTypedArray()) { _, which ->
+                      when (which) {
+                          0 -> newBlank(150, 60)
+                          1 -> newBlank(250, 90)
+                          2 -> newBlank(350, 120)
+                          3 -> newBlank(450, 150)
+                          else -> loadShipForEdit(ships[which - 4])
+                      }
+                      invalidate()
+                  }.show()
+              }
+
+              private fun loadShipForEdit(e: ShipEntry) {
+                  Thread {
+                      val b = act.store.bitmap(e.st, true)
+                      act.runOnUiThread {
+                          if (b == null) { act.toast("Could not read " + e.name); return@runOnUiThread }
+                          val w = b.width + 20; val h = b.height + 20
+                          if (w.toLong() * h > 1000000L) { act.toast("That ship is too big to edit"); return@runOnUiThread }
+                          val px = IntArray(b.width * b.height)
+                          b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+                          gw = w; gh = h
+                          cells = IntArray(gw * gh)
+                          for (y in 0 until b.height) for (x in 0 until b.width) {
+                              val c = px[y * b.width + x]
+                              if ((c ushr 24) < 128) continue
+                              val idx = colorIndex[c and 0xFFFFFF] ?: continue
+                              cells[(y + 10) * gw + x + 10] = idx + 1
+                          }
+                          undo.clear(); redo.clear(); modified = false
+                          shipTitle = e.name
+                          rebuildBitmap(); fitView(); invalidate()
+                      }
+                  }.start()
+              }
+
+              private fun exitDialog() {
+                  if (!modified) { act.closeBuilder(); return }
+                  AlertDialog.Builder(act).setTitle("Leave the builder?").setMessage("Unsaved changes will stay in the builder until the app is closed.")
+                      .setPositiveButton("Leave") { _, _ -> act.closeBuilder() }
+                      .setNegativeButton("Stay", null).show()
+              }
+
+              fun onBack() { exitDialog() }
+          }
+          EOF
+
+          cat > "$P/java/com/floatingsandbox/mobile/MainActivity.kt" <<'EOF'
+          package com.floatingsandbox.mobile
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.media.AudioAttributes
+          import android.media.MediaPlayer
+          import android.media.SoundPool
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.OpenableColumns
+          import android.view.View
+          import android.view.WindowManager
+          import org.json.JSONArray
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.io.PrintWriter
+          import java.io.StringWriter
+          import java.util.zip.ZipEntry
+          import java.util.zip.ZipOutputStream
+
+          class MainActivity : Activity() {
+              val mats = HashMap<Int, Mat>()
+              val matList = ArrayList<Mat>()
+              lateinit var store: ShipStore
+              private var game: GameView? = null
+              private var builder: BuilderView? = null
+              private var music: MediaPlayer? = null
+              private var sp: SoundPool? = null
+              private val brk = ArrayList<Int>()
+              private val boom = ArrayList<Int>()
+              @Volatile private var farewell: MediaPlayer? = null
+              private var errDlg: AlertDialog? = null
+              private val exec = java.util.concurrent.Executors.newSingleThreadExecutor()
+              private val badTracks = HashSet<String>()
+              @Volatile private var fwBusy = false
+              @Volatile private var fwGen = 0
+              private var lastFw = ""
+              private var noFwWarned = false
+              private val REQ_IMPORT = 701
+              private val REQ_EXPORT = 702
+              private var pendingExport: ShipEntry? = null
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val crashFile = File(getExternalFilesDir(null), "error_log.txt")
+                  Thread.setDefaultUncaughtExceptionHandler { _, e ->
+                      try { crashFile.writeText(trace(e)) } catch (_: Throwable) {}
+                      android.os.Process.killProcess(android.os.Process.myPid())
+                  }
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                  try {
+                      loadMaterials()
+                      store = ShipStore(this)
+                      store.scan()
+                      initSounds()
+                      val g = GameView(this)
+                      game = g
+                      setContentView(g)
+                      startFirstShip(g)
+                  } catch (e: Throwable) {
+                      showLog(trace(e))
+                      return
+                  }
+                  if (crashFile.exists()) {
+                      val t = crashFile.readText()
+                      crashFile.delete()
+                      showLog(t)
+                  }
+              }
+
+              private fun startFirstShip(g: GameView) {
+                  val prefs = getSharedPreferences("fs", 0)
+                  val crashedOn = prefs.getString("loading", "") ?: ""
+                  var start = -1
+                  for (i in store.ships.indices) if (store.ships[i].name.contains("Titanic") && !store.ships[i].name.contains("Christmas")) { start = i; break }
+                  if (start < 0 && store.ships.isNotEmpty()) start = 0
+                  if (start >= 0 && store.ships[start].name == crashedOn) {
+                      // the game died while loading this ship last time: pick another one
+                      toast("Skipped " + crashedOn + " (it crashed last time)")
+                      start = if (store.ships.size > 1) (start + 1) % store.ships.size else start
+                  }
+                  if (start >= 0) g.loadEntry(store.ships[start])
+              }
+
+              private fun trace(e: Throwable): String {
+                  val sw = StringWriter()
+                  e.printStackTrace(PrintWriter(sw))
+                  return sw.toString()
+              }
+
+              fun report(e: Throwable) {
+                  runOnUiThread {
+                      try {
+                          if (errDlg?.isShowing == true) return@runOnUiThread
+                          try { File(getExternalFilesDir(null), "last_error.txt").writeText(trace(e)) } catch (_: Throwable) {}
+                          val t = trace(e)
+                          errDlg = AlertDialog.Builder(this).setTitle("Recovered from an error").setMessage(t.take(3000))
+                              .setPositiveButton("Share") { _, _ ->
+                                  val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t)
+                                  startActivity(Intent.createChooser(i, "Share error log"))
+                              }
+                              .setNegativeButton("Close", null).show()
+                      } catch (_: Throwable) {}
+                  }
+              }
+
+              fun toast(m: String) { runOnUiThread { try { android.widget.Toast.makeText(this, m, android.widget.Toast.LENGTH_LONG).show() } catch (_: Throwable) {} } }
+
+              private fun showLog(t: String) {
+                  AlertDialog.Builder(this).setTitle("Error log").setMessage(t.take(4000))
+                      .setPositiveButton("Share") { _, _ ->
+                          val i = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t)
+                          startActivity(Intent.createChooser(i, "Share error log"))
+                      }
+                      .setNegativeButton("Close", null).show()
+              }
+
+              private fun loadMaterials() {
+                  val arr = JSONArray(assets.open("Data/materials.json").bufferedReader().readText())
+                  for (i in 0 until arr.length()) {
+                      val o = arr.getJSONObject(i)
+                      val sc = o.optString("structural_colour", "")
+                      if (sc.isEmpty()) continue
+                      val name = o.optString("name", "")
+                      val hull = o.optBoolean("is_hull", false)
+                      val rc = Color.parseColor(o.optString("render_colour", sc))
+                      val b = if (hull) 3f else if (name.contains("wood", true)) 1.6f else 0.85f
+                      val sci = Color.parseColor(sc) and 0xFFFFFF
+                      val m = Mat(name, o.optDouble("strength", 0.05).toFloat(), hull, rc and 0xFFFFFF, b, sci)
+                      mats[sci] = m
+                      matList.add(m)
+                  }
+              }
+
+              private fun initSounds() {
+                  val s = SoundPool.Builder().setMaxStreams(8).setAudioAttributes(
+                      AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                  ).build()
+                  sp = s
+                  for (f in assets.list("Data/Sounds") ?: emptyArray()) {
+                      try {
+                          val afd = assets.openFd("Data/Sounds/$f")
+                          val id = s.load(afd, 1)
+                          afd.close()
+                          if (f.startsWith("explosion")) boom.add(id) else brk.add(id)
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              // ------------------------------------------------------------------ farewell music
+
+              private fun trackFile(t: Track): File {
+                  if (t.file != null) return t.file
+                  val dir = File(cacheDir, "fw")
+                  dir.mkdirs()
+                  val f = File(dir, "t" + Math.abs(t.label.hashCode()) + "." + t.ext)
+                  if (!f.exists() || f.length() == 0L || (t.size > 1L && f.length() != t.size)) {
+                      val ins = t.vf?.open() ?: throw java.io.IOException("cannot open " + t.label)
+                      ins.use { i -> FileOutputStream(f).use { o -> i.copyTo(o) } }
+                  }
+                  return f
+              }
+
+              fun farewellCount(): Int = store.tracks.size
+
+              fun startFarewell(force: Boolean) {
+                  if (farewell != null || fwBusy) return
+                  val list = store.tracks.filter { !badTracks.contains(it.label) }
+                  if (list.isEmpty()) {
+                      if (force || !noFwWarned) {
+                          noFwWarned = true
+                          toast("No playable farewell music found. Put any audio files in a folder named 'farewell' in the repo, or import them from the Menu.")
+                      }
+                      return
+                  }
+                  fwBusy = true
+                  val gen = fwGen
+                  exec.execute {
+                      var started = false
+                      try {
+                          val order = list.shuffled().sortedBy { if (it.label == lastFw && list.size > 1) 1 else 0 }
+                          for (t in order) {
+                              if (gen != fwGen) break
+                              val m = MediaPlayer()
+                              try {
+                                  val f = trackFile(t)
+                                  m.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                                  FileInputStream(f).use { fi -> m.setDataSource(fi.fd) }
+                                  m.setVolume(1f, 1f)
+                                  m.prepare()
+                                  m.setOnCompletionListener { mp ->
+                                      try { mp.release() } catch (_: Exception) {}
+                                      if (farewell === mp) farewell = null
+                                      try { music?.start() } catch (_: Exception) {}
+                                  }
+                                  m.setOnErrorListener { mp, _, _ ->
+                                      try { mp.release() } catch (_: Exception) {}
+                                      if (farewell === mp) farewell = null
+                                      try { music?.start() } catch (_: Exception) {}
+                                      true
+                                  }
+                                  if (gen != fwGen) { m.release(); break }
+                                  try { music?.pause() } catch (_: Exception) {}
+                                  m.start()
+                                  farewell = m
+                                  lastFw = t.label
+                                  started = true
+                                  toast("Farewell: " + t.label)
+                                  break
+                              } catch (e: Throwable) {
+                                  try { m.release() } catch (_: Throwable) {}
+                                  badTracks.add(t.label)
+                              }
+                          }
+                      } finally { fwBusy = false }
+                      if (!started && gen == fwGen) toast("None of the " + list.size + " farewell file(s) could be played by this phone.")
+                  }
+              }
+
+              fun stopFarewell() {
+                  fwGen++
+                  val f = farewell ?: return
+                  farewell = null
+                  try { f.stop() } catch (_: Exception) {}
+                  try { f.release() } catch (_: Exception) {}
+                  try { music?.start() } catch (_: Exception) {}
+              }
+
+              fun playBreak() { if (brk.isNotEmpty()) sp?.play(brk.random(), 0.6f, 0.6f, 1, 0, 1f) }
+              fun playBoom() { if (boom.isNotEmpty()) sp?.play(boom.random(), 1f, 1f, 1, 0, 1f) }
+
+              // ------------------------------------------------------------------ builder / screens
+
+              fun openBuilder(unused: Any?) {
+                  runOnUiThread {
+                      val g = game ?: return@runOnUiThread
+                      g.paused = true
+                      var bv = builder
+                      if (bv == null) { bv = BuilderView(this, 250, 90); builder = bv }
+                      setContentView(bv)
+                  }
+              }
+
+              fun closeBuilder() {
+                  runOnUiThread {
+                      val g = game ?: return@runOnUiThread
+                      setContentView(g)
+                      g.paused = false
+                  }
+              }
+
+              fun testShip(name: String, st: Bitmap, tex: Bitmap) {
+                  runOnUiThread {
+                      val g = game ?: return@runOnUiThread
+                      setContentView(g)
+                      g.paused = false
+                      g.loadBitmaps(name, st, tex)
+                  }
+              }
+
+              override fun onBackPressed() {
+                  val b = builder
+                  if (b != null && game != null && b.parent != null) { b.onBack(); return }
+                  super.onBackPressed()
+              }
+
+              // ------------------------------------------------------------------ menu, import, export
+
+              fun showMenu() {
+                  runOnUiThread {
+                      val items = arrayOf(
+                          "Reset ship",
+                          "Import ships / music / OBB",
+                          "Export a ship (zip)",
+                          "Play farewell music now (test)",
+                          "Where are my files?"
+                      )
+                      AlertDialog.Builder(this).setTitle("Menu").setItems(items) { _, which ->
+                          when (which) {
+                              0 -> game?.resetShip()
+                              1 -> startImport()
+                              2 -> chooseExport()
+                              3 -> { stopFarewell(); startFarewell(true) }
+                              4 -> showInfo()
+                          }
+                      }.show()
+                  }
+              }
+
+              private fun showInfo() {
+                  val sb = StringBuilder()
+                  sb.append("OBB folder (ships saved here, put files here):\n").append(store.obbDir.absolutePath).append("\n\n")
+                  sb.append("Ships found: ").append(store.ships.size).append("\n")
+                  sb.append("Farewell tracks found: ").append(store.tracks.size).append("\n")
+                  sb.append("Loose files in OBB folder: ").append(store.looseFiles).append("\n")
+                  sb.append("Archives (.obb / .zip) read: ").append(store.archives).append("\n\n")
+                  sb.append("Any audio file in the OBB folder or in an .obb/.zip archive is used as farewell music, with any name and any format your phone can play. ")
+                  sb.append("Use 'Import' to copy files in without needing the Android folder.")
+                  AlertDialog.Builder(this).setTitle("Files").setMessage(sb.toString()).setPositiveButton("OK", null).show()
+              }
+
+              private fun startImport() {
+                  try {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE)
+                      i.type = "*/*"
+                      i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                      startActivityForResult(i, REQ_IMPORT)
+                  } catch (e: Throwable) { toast("Could not open the file picker: " + e.message) }
+              }
+
+              private fun chooseExport() {
+                  val list = store.ships
+                  if (list.isEmpty()) { toast("No ships"); return }
+                  val names = Array(list.size) { i -> list[i].name }
+                  AlertDialog.Builder(this).setTitle("Export which ship?").setItems(names) { _, which ->
+                      pendingExport = list[which]
+                      try {
+                          val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                          i.addCategory(Intent.CATEGORY_OPENABLE)
+                          i.type = "application/zip"
+                          i.putExtra(Intent.EXTRA_TITLE, store.safeName(list[which].name) + ".zip")
+                          startActivityForResult(i, REQ_EXPORT)
+                      } catch (e: Throwable) { toast("Could not open the save dialog: " + e.message) }
+                  }.show()
+              }
+
+              private fun displayName(u: Uri): String {
+                  var n = ""
+                  try {
+                      contentResolver.query(u, null, null, null, null)?.use { c ->
+                          val ix = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                          if (ix >= 0 && c.moveToFirst()) n = c.getString(ix) ?: ""
+                      }
+                  } catch (_: Throwable) {}
+                  if (n.isEmpty()) n = u.lastPathSegment?.substringAfterLast('/') ?: "file"
+                  return n
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (res != RESULT_OK || data == null) return
+                  if (req == REQ_IMPORT) {
+                      val uris = ArrayList<Uri>()
+                      val cd = data.clipData
+                      if (cd != null) { for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri) }
+                      else data.data?.let { uris.add(it) }
+                      Thread {
+                          var ok = 0
+                          for (u in uris) {
+                              try {
+                                  val name = displayName(u).replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                                  val e = name.substringAfterLast('.', "").lowercase()
+                                  val sub = if (e == "obb" || e == "zip") "" else if (e == "shp" || e == "png" || e == "bmp") "Ships" else "Farewell"
+                                  val dir = if (sub.isEmpty()) store.obbDir else File(store.obbDir, sub)
+                                  dir.mkdirs()
+                                  contentResolver.openInputStream(u)?.use { i -> FileOutputStream(File(dir, name)).use { o -> i.copyTo(o) } }
+                                  ok++
+                              } catch (t: Throwable) { toast("Could not import: " + (t.message ?: "")) }
+                          }
+                          store.scan()
+                          toast("Imported " + ok + " file(s). Ships: " + store.ships.size + ", farewell tracks: " + store.tracks.size)
+                      }.start()
+                  } else if (req == REQ_EXPORT) {
+                      val e = pendingExport ?: return
+                      val u = data.data ?: return
+                      Thread {
+                          try {
+                              val base = store.safeName(e.name)
+                              val out = contentResolver.openOutputStream(u) ?: throw java.io.IOException("cannot write")
+                              ZipOutputStream(out).use { z ->
+                                  z.putNextEntry(ZipEntry(base + "_structure.png"))
+                                  e.st.open()?.use { it.copyTo(z) }
+                                  z.closeEntry()
+                                  val tx = e.tex
+                                  if (tx != null) {
+                                      z.putNextEntry(ZipEntry(base + "_texture.png"))
+                                      tx.open()?.use { it.copyTo(z) }
+                                      z.closeEntry()
+                                  }
+                                  val o = org.json.JSONObject()
+                                  o.put("structure_image", base + "_structure.png")
+                                  if (tx != null) o.put("texture_image", base + "_texture.png")
+                                  o.put("ship_name", e.name)
+                                  val off = org.json.JSONObject(); off.put("x", 0.0); off.put("y", 0.0)
+                                  o.put("offset", off)
+                                  z.putNextEntry(ZipEntry(base + ".shp"))
+                                  z.write(o.toString().toByteArray(Charsets.UTF_8))
+                                  z.closeEntry()
+                              }
+                              toast("Exported " + e.name)
+                          } catch (t: Throwable) { toast("Export failed: " + (t.message ?: "")) }
+                      }.start()
+                  }
+              }
+
+              // ------------------------------------------------------------------ lifecycle
+
+              override fun onResume() {
+                  super.onResume()
+                  if (builder?.parent == null) game?.paused = false
+                  try {
+                      if (music == null) {
+                          val mf = (assets.list("Data/Music") ?: emptyArray()).firstOrNull() ?: return
+                          val afd = assets.openFd("Data/Music/$mf")
+                          val m = MediaPlayer()
+                          m.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                          afd.close()
+                          m.isLooping = true
+                          m.setVolume(0.35f, 0.35f)
+                          m.prepare()
+                          music = m
+                      }
+                      if (farewell == null) music?.start() else farewell?.start()
+                  } catch (_: Exception) {}
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  game?.paused = true
+                  try { music?.pause() } catch (_: Exception) {}
+                  try { farewell?.pause() } catch (_: Exception) {}
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  game?.stop()
+                  music?.release(); music = null
+                  try { farewell?.release() } catch (_: Exception) {}
+                  farewell = null
+                  sp?.release(); sp = null
+                  exec.shutdownNow()
+              }
+          }
+          EOF
 
           base64 -d <<'EOF' | tar xz -C "$P/assets"
           H4sIAAlGDWsC/+x9BUBU29r2gEhJC4IgOoQSEjMDDCE1dDfSIt1dktIhIh2SoiANktJIiyCldEmJlCggIfWDcu93rmfwcM9/zzn3
@@ -2683,10 +3934,10 @@ jobs:
               c.save('ghost', 'Ghost Ship Dutchman')
           def longship():
               c = C(190, 70); hull(c, 8, 180, 12, HULL_WOOD, bowrise=0.4, sternrise=0.4, bowlen=0.18, sternlen=0.18, sheer=8, decks=())
-              c.line(8, 20, 8, 32, ST_MAST); c.rect(5, 32, 9, 38, ST_RED); c.line(180, 20, 180, 30, ST_MAST); c.disc(181, 34, 3, ST_RED)
+              c.line(8, 17, 8, 32, ST_MAST); c.rect(5, 32, 9, 38, ST_RED); c.line(180, 19, 180, 30, ST_MAST); c.disc(181, 34, 3, ST_RED)
               mast(c, 94, 13, 56); c.line(80, 56, 108, 56, ST_MAST)
-              for i, x in enumerate(range(80, 108, 7)): c.rect(x, 30, x + 5, 55, ST_RED if i % 2 == 0 else ST_WOOD)
-              for x in range(30, 160, 10): c.disc(x, 17, 2, ST_ORANGE)
+              for i, x in enumerate(range(80, 108, 7)): c.rect(x, 30, x + 6, 55, ST_RED if i % 2 == 0 else ST_WOOD)
+              for x in range(30, 160, 10): c.disc(x, 15, 2, ST_ORANGE)
               c.save('longship', 'Dragon Longship')
           def ark():
               c = C(200, 75); hull(c, 6, 190, 18, HULL_DWOOD, bowrise=0.5, sternrise=0.5, bowlen=0.1, sternlen=0.1, sheer=3, decks=(0.5,))
@@ -2711,7 +3962,7 @@ jobs:
               for r in range(4):
                   for k in range(12):
                       x = 60 + k * 14
-                      if x < 205: c.rect(x, 19 + r * 7, x + 12, 24 + r * 7, cols[(k * 3 + r) % len(cols)])
+                      if x < 205: c.rect(x, 19 + r * 7, x + 13, 25 + r * 7, cols[(k * 3 + r) % len(cols)])
               c.rect(14, 19, 40, 48, ST_WHITE); c.rect(20, 49, 34, 54, ST_WHITE); c.windows(16, 38, 40, 3, 3, 4); c.save('container2', 'Mega Container Ship')
           def tanker():
               c = C(250, 56); hull(c, 4, 245, 20, HULL_BLACK, bowrise=0.5, sternrise=0.2, bowlen=0.08, decks=(0.5,), sheer=0, boot=HULL_RED, bootH=6)
@@ -2784,17 +4035,91 @@ jobs:
           print('assets generated')
           EOF
           python3 -m pip install --quiet pillow || python3 -m pip install --quiet --break-system-packages pillow
+          cat > gen_xmas.py <<'EOF'
+          import sys, os, json, shutil
+          from PIL import Image
+          A = sys.argv[1]
+          st = Image.open(os.path.join(A, 'rms_titanic_structure.png')).convert('RGBA')
+          tx = Image.open(os.path.join(A, 'rms_titanic_texture.png')).convert('RGBA').resize(st.size, Image.BICUBIC)
+          W, H = st.size
+          sp = st.load(); tp = tx.load()
+          def solid(x, y):
+              if x < 0 or y < 0 or x >= W or y >= H: return False
+              r, g, b, a = sp[x, y]
+              return a >= 128 and not (r >= 250 and g >= 250 and b >= 250)
+          def put(x, y, c):
+              if solid(x, y): tp[x, y] = c + (255,)
+          RED = (225, 30, 35); GREEN = (40, 175, 70); YEL = (255, 215, 60); BLUE = (70, 140, 255); WHITE = (244, 248, 255)
+          LIGHTS = [RED, GREEN, YEL, BLUE]
+          # make sure every solid cell has an opaque texture colour
+          for y in range(H):
+              for x in range(W):
+                  if solid(x, y) and tp[x, y][3] < 200:
+                      r, g, b, a = tp[x, y]
+                      if a < 30: tp[x, y] = (120, 120, 130, 255)
+                      else: tp[x, y] = (r, g, b, 255)
+          # candy-stripe funnels (yellow cells)
+          for y in range(H):
+              for x in range(W):
+                  if solid(x, y):
+                      r, g, b, a = tp[x, y]
+                      if r > 190 and g > 130 and b < 110 and r - b > 90:
+                          tp[x, y] = (205, 35, 40, 255) if ((x + y) % 8) < 3 else (245, 245, 245, 255)
+          # green + red garland swags along the hull side
+          y0 = int(round(H * 0.70))
+          for x in range(6, W - 6):
+              k = (x % 22) / 22.0
+              yy = y0 + int(round(3.0 * (1 - abs(2 * k - 1) ** 2)))
+              put(x, yy, (30, 150, 60))
+              if (x % 22) == 0:
+                  for dy in range(-1, 3): put(x, y0 + dy, RED)
+              if (x % 22) == 11:
+                  put(x, yy + 1, YEL)
+          # string lights on every upward facing edge, snow on the rest
+          for x in range(W):
+              for y in range(H):
+                  if solid(x, y) and not solid(x, y - 1):
+                      if x % 4 == 0:
+                          put(x, y, LIGHTS[(x // 4) % 4])
+                          put(x, y + 1, LIGHTS[(x // 4) % 4])
+                      elif ((x * 7 + y * 13) % 10) < 8:
+                          put(x, y, WHITE)
+          # thin vertical masts get lights too
+          for y in range(H):
+              for x in range(W):
+                  if solid(x, y) and not solid(x - 1, y) and not solid(x + 1, y) and y % 3 == 0:
+                      put(x, y, LIGHTS[(y // 3) % 4])
+          st.save(os.path.join(A, 'christmas_titanic_structure.png'))
+          tx.save(os.path.join(A, 'christmas_titanic_texture.png'))
+          json.dump({"structure_image": "christmas_titanic_structure.png", "texture_image": "christmas_titanic_texture.png",
+                     "ship_name": "Christmas Titanic", "offset": {"x": 0.0, "y": -8.0}}, open(os.path.join(A, 'Christmas Titanic.shp'), 'w'))
+          print('christmas titanic generated')
+          EOF
           python3 gen_assets.py "$P/assets"
           python3 gen_ships.py "$P/assets/Ships"
-          # farewell music: put your 3 tracks in a folder called "farewell" in the repo (mp3/wav/ogg all work)
-          shopt -s nullglob nocaseglob
-          for f in farewell/*.mp3 farewell/*.wav farewell/*.ogg farewell/*.m4a farewell/*.aac farewell/*.flac farewell/*.opus *.mp3 *.wav *.ogg *.m4a *.aac *.flac *.opus; do
-            b="${f##*/}"; b="${b,,}"; b="${b//[^a-z0-9._-]/_}"
-            cp "$f" "$P/assets/Data/Farewell/$b" || echo "could not copy $f"
-          done
-          shopt -u nocaseglob
+          python3 gen_xmas.py "$P/assets/Ships"
+          # farewell music: ANY audio file in the repo is picked up - any folder, any file name, any format.
+          # Files inside a folder whose name contains "farewell" are taken whatever their extension is.
+          mkdir -p "$P/assets/Data/Farewell"
+          fwi=0
+          while IFS= read -r -d '' f; do
+            nm="${f##*/}"; ex="${nm##*.}"; ex="${ex,,}"; lowp="${f,,}"
+            case "$ex" in
+              md|txt|yml|yaml|json|png|jpg|jpeg|gif|webp|bmp|py|kt|gradle|gitkeep|keep|ini|log|html|xml|shp|zip|obb) continue ;;
+            esac
+            take=0
+            case "$ex" in
+              mp3|wav|ogg|oga|opus|m4a|aac|flac|mp4|3gp|3gpp|amr|awb|mid|midi|mka|webm|wma|ape|wv|aif|aiff|alac|caf|ac3|m4b|mp2|mpga|spx|xmf) take=1 ;;
+            esac
+            case "$lowp" in *farewell*) take=1 ;; esac
+            if [ "$take" = "1" ]; then
+              fwi=$((fwi+1))
+              safe="${nm//[^A-Za-z0-9._-]/_}"
+              cp "$f" "$P/assets/Data/Farewell/${fwi}_${safe}" || echo "could not copy $f"
+            fi
+          done < <(find . \( -path ./android -o -path ./.git -o -path ./.github \) -prune -o -type f -print0)
           ls -la "$P/assets/Data/Farewell" || true
-          echo "Farewell tracks found: $(ls "$P/assets/Data/Farewell" | wc -l)"
+          echo "Farewell tracks found: $fwi"
           cat > icon.py <<'EOF'
           import sys, os, glob
           from PIL import Image, ImageDraw
@@ -2814,7 +4139,7 @@ jobs:
               d.line([(0, y), (S, y)], fill=c)
           d.ellipse([360, 50, 440, 130], fill=(255, 236, 140))
           ship = None
-          for p in glob.glob(os.path.join(game, '*titanic_texture.png')) + glob.glob(os.path.join(game, '*_texture.png')):
+          for p in glob.glob(os.path.join(game, 'rms_titanic_texture.png')) + glob.glob(os.path.join(game, '*_texture.png')):
               try:
                   ship = Image.open(p).convert('RGBA')
                   break
