@@ -1355,6 +1355,11 @@ jobs:
               private val skyP = Paint()
               private val seaP = Paint()
               private val seaF = Paint()
+              private val oceanShaders = ArrayList<BitmapShader>()   // animated ocean (frames of the GIF)
+              private var oceanDelays = IntArray(0)
+              private var oceanTotal = 0
+              private var oceanMs = 0f
+              private var oceanLastNs = 0L
               private val sandP = Paint()
               private val shipP = Paint()
               private val waterP = Paint()
@@ -1448,6 +1453,27 @@ jobs:
                   } else seaP.color = 0xFF1E6FB4.toInt()
                   seaP.alpha = if (fsw != null) 255 else 225
                   seaF.color = 0x401E78C8
+                  // animated ocean from the GIF in the repo (the build turns it into frames); the old ocean stays as the fallback
+                  try {
+                      val meta = act.assets.open("Data/Textures/ocean_anim.txt").bufferedReader().use { it.readLines() }
+                      val dims = meta[0].trim().split(" ").map { it.toInt() }
+                      val delays = meta[1].trim().split(",").map { it.trim().toInt().coerceAtLeast(20) }
+                      val fw = dims[0]; val fh = dims[1]; val fn = dims[2]
+                      val strip = bmp("Data/Textures/ocean_anim.png")
+                      if (strip != null && strip.width == fw && strip.height == fh * fn && delays.size == fn) {
+                          val k = 570f / fw      // one tile is 570 m wide = 1 m per GIF pixel, top of the GIF sits at sea level
+                          for (i in 0 until fn) {
+                              val fb = Bitmap.createBitmap(strip, 0, i * fh, fw, fh)
+                              val sh = BitmapShader(fb, Shader.TileMode.REPEAT, Shader.TileMode.CLAMP)
+                              val m = Matrix(); m.setScale(k, -k); sh.setLocalMatrix(m)
+                              oceanShaders.add(sh)
+                          }
+                          oceanDelays = delays.toIntArray(); oceanTotal = delays.sum()
+                          seaP.isFilterBitmap = true; seaF.isFilterBitmap = true
+                          seaP.alpha = 255
+                          strip.recycle()
+                      }
+                  } catch (_: Throwable) { oceanShaders.clear() }
                   val fss = bmp("Data/Textures/sand_fs.jpg")
                   val sb = fss ?: bmp("Data/Textures/sand_1.jpg")
                   if (sb != null) {
@@ -1619,6 +1645,17 @@ jobs:
                   path.lineTo(x1, sim.surf(x1))
                   path.lineTo(x1, botY)
                   path.close()
+                  if (oceanShaders.isNotEmpty()) {
+                      val od = ((nowNs - oceanLastNs) / 1000000f).coerceIn(0f, 250f)
+                      oceanLastNs = nowNs
+                      if (!paused) { oceanMs += od; if (oceanMs > 1.0e6f) oceanMs %= oceanTotal.toFloat() }
+                      var tt = (oceanMs % oceanTotal.toFloat()).toInt()
+                      var fi = 0
+                      for (i in oceanDelays.indices) { tt -= oceanDelays[i]; if (tt < 0) { fi = i; break } }
+                      seaP.shader = oceanShaders[fi]
+                      seaF.shader = oceanShaders[fi]   // the see-through tint over the ship below water uses the same ocean picture
+                      seaF.alpha = 100
+                  }
                   c.drawPath(path, seaP)
                   if (sim.floorY > -1.0e6f) c.drawRect(x0, sim.floorY - 400f, x1, sim.floorY, sandP)
                   try { sim.prepare() } catch (e: Throwable) { sim.quads = 0; sim.wquads = 0; act.report(e) }
@@ -5203,6 +5240,44 @@ jobs:
               print('power ships generated')
           EOF
           python3 gen_power_ships.py "$P/assets"
+          cat > gen_ocean.py <<'EOF'
+          import sys, os, math
+          from PIL import Image, ImageSequence
+
+          # Turns the ocean GIF from the repo into the frames the game plays (same frames, same timing).
+          A, SRC = sys.argv[1], sys.argv[2]
+          try:
+              im = Image.open(SRC)
+              size = None
+              frames, delays = [], []
+              for f in ImageSequence.Iterator(im):
+                  g = f.convert('RGB').copy()
+                  if size is None: size = g.size
+                  if g.size != size: g = g.resize(size, Image.LANCZOS)
+                  frames.append(g)
+                  delays.append(max(20, int(f.info.get('duration', 100) or 100)))
+              n = len(frames)
+              if n < 2: raise ValueError('the gif has only one frame')
+              # keep memory sane on a phone: at most 120 frames and about 24 million pixels in total
+              if n > 120:
+                  k = (n + 119) // 120
+                  delays = [sum(delays[i:i + k]) for i in range(0, n, k)]; frames = frames[::k]; n = len(frames)
+              w, h = size
+              if w * h * n > 24000000:
+                  s = math.sqrt(24000000.0 / (w * h * n))
+                  w, h = max(1, int(w * s)), max(1, int(h * s))
+                  frames = [g.resize((w, h), Image.LANCZOS) for g in frames]
+              strip = Image.new('RGB', (w, h * n))
+              for i, g in enumerate(frames): strip.paste(g, (0, i * h))
+              d = os.path.join(A, 'Data', 'Textures'); os.makedirs(d, exist_ok=True)
+              strip.save(os.path.join(d, 'ocean_anim.png'), optimize=True)
+              open(os.path.join(d, 'ocean_anim.txt'), 'w').write('%d %d %d\n%s\n' % (w, h, n, ','.join(str(x) for x in delays)))
+              print('ocean gif: %d frames, %dx%d, %d ms loop' % (n, w, h, sum(delays)))
+          except Exception as e:
+              print('ocean gif skipped:', e)
+          EOF
+          OCEAN_GIF=$(ls ocean.gif 2>/dev/null || find . -maxdepth 1 -iname '*.gif' | head -n 1)
+          if [ -n "$OCEAN_GIF" ]; then python3 gen_ocean.py "$P/assets" "$OCEAN_GIF"; else echo "No .gif in the repo root - keeping the default ocean."; fi
           # (generated ships removed: only real Floating Sandbox ships are packed)
                     # farewell music: ANY audio file in the repo is picked up - any folder, any file name, any format.
           # Files inside a folder whose name contains "farewell" are taken whatever their extension is.
